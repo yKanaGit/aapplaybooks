@@ -1,0 +1,215 @@
+---
+- name: Test CVE Ranking Logic
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    vulnerability_top: 10
+
+  tasks:
+    - name: Test case 1 - Single CVE
+      block:
+        - name: Set test data (single CVE)
+          ansible.builtin.set_fact:
+            _new_cves_full:
+              - cve_id: "CVE-2022-43552"
+                impact: "Low"
+                cvss3_score: "5.9"
+                known_exploit: false
+                systems_affected: 3
+
+        - name: Set notification flag
+          ansible.builtin.set_fact:
+            _should_notify: true
+
+        - name: Rank new CVEs (loop-based sorting)
+          block:
+            - name: Initialize ranked list
+              ansible.builtin.set_fact:
+                _ranked_new_cves: []
+
+            - name: Add sort keys to each CVE
+              ansible.builtin.set_fact:
+                _ranked_new_cves: "{{ _ranked_new_cves + [_cve_with_keys] }}"
+              vars:
+                _impact_order:
+                  critical: 0
+                  important: 1
+                  moderate: 2
+                  low: 3
+                _cve_with_keys: >-
+                  {{
+                    item | combine({
+                      '_sort_exploit': (0 if (item.known_exploit is sameas true) else 1),
+                      '_sort_impact': (_impact_order.get((item.impact | default('') | lower), 99)),
+                      '_sort_cvss': (0 - (item.cvss3_score | default(0) | float)),
+                      '_sort_hosts': (0 - (item.systems_affected | default(0) | int))
+                    })
+                  }}
+              loop: "{{ _new_cves_full }}"
+              loop_control:
+                label: "{{ item.cve_id }}"
+
+            - name: Sort CVEs by priority
+              ansible.builtin.set_fact:
+                _ranked_new_cves: >-
+                  {{
+                    _ranked_new_cves
+                    | sort(attribute='cve_id')
+                    | sort(attribute='_sort_hosts')
+                    | sort(attribute='_sort_cvss')
+                    | sort(attribute='_sort_impact')
+                    | sort(attribute='_sort_exploit')
+                    | list
+                  }}
+
+        - name: Validate ranked CVEs type
+          ansible.builtin.assert:
+            that:
+              - _ranked_new_cves is sequence
+              - _ranked_new_cves is not string
+              - _ranked_new_cves is not mapping
+              - _ranked_new_cves | length == 1
+            fail_msg: "_ranked_new_cves must be a list of dictionaries, got: {{ _ranked_new_cves | type_debug }}"
+
+        - name: Validate first CVE has cve_id
+          ansible.builtin.assert:
+            that:
+              - _ranked_new_cves[0] is mapping
+              - _ranked_new_cves[0].cve_id is defined
+              - _ranked_new_cves[0].cve_id == "CVE-2022-43552"
+            fail_msg: "CVE must have cve_id attribute"
+
+        - name: Display test 1 result
+          ansible.builtin.debug:
+            msg: "✅ Test 1 (Single CVE) PASSED: {{ _ranked_new_cves[0].cve_id }}"
+
+    - name: Test case 2 - Multiple CVEs with different priorities
+      block:
+        - name: Set test data (multiple CVEs)
+          ansible.builtin.set_fact:
+            _new_cves_full:
+              - cve_id: "CVE-2022-43552"
+                impact: "Low"
+                cvss3_score: "5.9"
+                known_exploit: false
+                systems_affected: 3
+              - cve_id: "CVE-2024-99999"
+                impact: "Critical"
+                cvss3_score: "9.8"
+                known_exploit: true
+                systems_affected: 5
+              - cve_id: "CVE-2023-12345"
+                impact: "Important"
+                cvss3_score: "7.5"
+                known_exploit: false
+                systems_affected: 2
+
+        - name: Rank new CVEs (loop-based sorting)
+          block:
+            - name: Initialize ranked list
+              ansible.builtin.set_fact:
+                _ranked_new_cves: []
+
+            - name: Add sort keys to each CVE
+              ansible.builtin.set_fact:
+                _ranked_new_cves: "{{ _ranked_new_cves + [_cve_with_keys] }}"
+              vars:
+                _impact_order:
+                  critical: 0
+                  important: 1
+                  moderate: 2
+                  low: 3
+                _cve_with_keys: >-
+                  {{
+                    item | combine({
+                      '_sort_exploit': (0 if (item.known_exploit is sameas true) else 1),
+                      '_sort_impact': (_impact_order.get((item.impact | default('') | lower), 99)),
+                      '_sort_cvss': (0 - (item.cvss3_score | default(0) | float)),
+                      '_sort_hosts': (0 - (item.systems_affected | default(0) | int))
+                    })
+                  }}
+              loop: "{{ _new_cves_full }}"
+              loop_control:
+                label: "{{ item.cve_id }}"
+
+            - name: Sort CVEs by priority
+              ansible.builtin.set_fact:
+                _ranked_new_cves: >-
+                  {{
+                    _ranked_new_cves
+                    | sort(attribute='cve_id')
+                    | sort(attribute='_sort_hosts')
+                    | sort(attribute='_sort_cvss')
+                    | sort(attribute='_sort_impact')
+                    | sort(attribute='_sort_exploit')
+                    | list
+                  }}
+
+        - name: Validate ranked CVEs type
+          ansible.builtin.assert:
+            that:
+              - _ranked_new_cves is sequence
+              - _ranked_new_cves is not string
+              - _ranked_new_cves | length == 3
+            fail_msg: "_ranked_new_cves must be a list, got: {{ _ranked_new_cves | type_debug }}"
+
+        - name: Validate ranking order (exploit + critical first)
+          ansible.builtin.assert:
+            that:
+              - _ranked_new_cves[0].cve_id == "CVE-2024-99999"
+              - _ranked_new_cves[0].known_exploit is sameas true
+              - _ranked_new_cves[0].impact == "Critical"
+            fail_msg: "First CVE should be CVE-2024-99999 (exploit + critical)"
+
+        - name: Display test 2 result
+          ansible.builtin.debug:
+            msg: |-
+              ✅ Test 2 (Multiple CVEs) PASSED
+              Ranking order:
+              1. {{ _ranked_new_cves[0].cve_id }} ({{ _ranked_new_cves[0].impact }}, exploit: {{ _ranked_new_cves[0].known_exploit }})
+              2. {{ _ranked_new_cves[1].cve_id }} ({{ _ranked_new_cves[1].impact }}, exploit: {{ _ranked_new_cves[1].known_exploit }})
+              3. {{ _ranked_new_cves[2].cve_id }} ({{ _ranked_new_cves[2].impact }}, exploit: {{ _ranked_new_cves[2].known_exploit }})
+
+    - name: Test case 3 - JSON conversion test
+      block:
+        - name: Set test notification report
+          ansible.builtin.set_fact:
+            _notification_report:
+              source: "satellite"
+              generated_at: "2026-11-30T12:00:00+00:00"
+              mode: "top"
+              complete: true
+              cves: "{{ _ranked_new_cves[:vulnerability_top | int] }}"
+
+        - name: Convert to JSON and back
+          ansible.builtin.set_fact:
+            _notification_json: "{{ _notification_report | to_nice_json }}"
+
+        - name: Validate JSON cves field is array
+          ansible.builtin.set_fact:
+            _parsed_report: "{{ _notification_json | from_json }}"
+
+        - name: Assert cves is array
+          ansible.builtin.assert:
+            that:
+              - _parsed_report.cves is sequence
+              - _parsed_report.cves is not string
+              - _parsed_report.cves | length > 0
+            fail_msg: "cves field must be an array in JSON"
+
+        - name: Display test 3 result
+          ansible.builtin.debug:
+            msg: "✅ Test 3 (JSON Conversion) PASSED: cves array has {{ _parsed_report.cves | length }} items"
+
+    - name: All tests completed
+      ansible.builtin.debug:
+        msg: |-
+          ✅✅✅ ALL TESTS PASSED ✅✅✅
+
+          Test results:
+          - Single CVE ranking: PASSED
+          - Multiple CVE ranking: PASSED
+          - JSON array conversion: PASSED
+
+          Ranking logic is working correctly.
