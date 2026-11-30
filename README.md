@@ -94,8 +94,8 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
 
 | コンポーネント | 説明 |
 |---------------|------|
-| `satellite_vulnerability.py` | Satellite Lightspeed APIから脆弱性情報を取得 |
-| `slack_notify.py` | 脆弱性情報をSlackに通知 |
+| `satellite_vulnerability.py` | Satellite Lightspeed APIから脆弱性情報を取得し、Satellite REST APIからパッチ適用可否を追加 |
+| `slack_notify.py` | 脆弱性情報とパッチ適用可否をSlackに通知 |
 | `satellite-vulnerability-report.yml` | AAP 2.4用Playbook |
 | `setup-lightspeed.sh` | Lightspeed on-premises自動セットアップ |
 | `setup-vulnerability-report.py` | AAP リソース自動作成 |
@@ -249,6 +249,53 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
    **検証済み結果** (2026-11-30):
    - Slack通知成功
 
+### パッチ適用可否情報の表示（2026-11-30追加）
+
+脆弱性情報に加えて、Satellite REST APIから各ホストのパッチ適用可否を取得し、Slack通知に表示します。
+
+**追加情報**:
+- **Content View**: ホストが割り当てられているContent View
+- **Lifecycle Environment**: ホストが所属するLifecycle Environment
+- **パッチ適用可否**: 各RHSAに対する適用可否
+  - `適用可能`: Applicable=true、Installable=true
+  - `現環境では適用不可`: Applicable=true、Installable=false（Content Viewに含まれているが、ホストの環境には未配布）
+  - `該当Errataなし`: Applicable=false
+  - `適用可否不明`: API取得失敗
+
+**使用API**:
+- `GET /api/v2/hosts?search=name = hostname` - Host ID取得
+- `GET /api/v2/hosts/{id}/errata?include_applicable=true&search=errata_id = RHSA-...` - Errata状態取得
+
+**実行例**:
+```bash
+# Content Viewでnode3を除外してデモ対象（node1, node2）のみ取得
+python3 satellite_vulnerability.py \
+    --satellite-url https://satellite.example.com \
+    --username admin \
+    --password <password> \
+    --organization-id 1 \
+    --location-id 2 \
+    --cve CVE-2022-43552 \
+    --content-view RHEL7-Patch-Demo
+```
+
+**Slack通知表示例**:
+```
+ホスト名　node1.example.com
+OS　RHEL 7.9
+ホストの RHSA　RHSA-2023:7743
+Content View　RHEL7-Patch-Demo
+Lifecycle Environment　RHEL7_QA
+
+パッチ適用可否
+  RHSA-2023:7743　現環境では適用不可
+```
+
+**注意事項**:
+- Host ID は実行中にキャッシュされ、同一ホストへの重複APIアクセスを回避
+- API取得失敗時は「適用可否不明」と表示され、エラーでは停止しない
+- 既存の --content-view フィルターは維持され、指定したContent ViewのホストのみがSatellite REST API照会の対象
+
 ### シンプル版の特徴（setup-lightspeed-simple.sh）
    - 動作確認済みの手動手順をベースにした実装
    - 設定ファイル必須（対話入力は最小限）
@@ -280,6 +327,7 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
 - **bootstrap-ssh.shによるSSH初期設定の自動化**: 手動でのSSH設定は検証済み、スクリプト実行は未検証
 - **最新版setup-lightspeed-simple.shによる新規環境での全工程一括構築**: 個別フェーズは検証済み
 - **node3の実際の未登録状態の確認**: 登録スキップロジックは実装済み
+- **パッチ適用可否情報の取得と表示**: API実装完了、実環境での動作確認は未実施
 - **ELS CVE検知**: ELS環境構築スクリプトは実装済み、実際のCVE増加は未確認
 - **CVE通知とSlack承認フローの統合**: Slack通知は検証済み、パッチ適用承認フローは未統合
 - **パッチ適用と結果通知**: 手動パッチ適用は可能、自動化は未検証

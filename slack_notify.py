@@ -220,13 +220,43 @@ def host_blocks(hosts, filtered_count, source=None):
         # RHSA info
         host_text += f"ホストの RHSA　{advisory_text(host.get('rhsa_ids'))}\n"
 
-        # Satellite-specific tags (if source is satellite)
+        # Content View and Lifecycle Environment (from direct fields)
+        if source == "satellite":
+            cv = host.get("content_view")
+            le = host.get("lifecycle_environment")
+            if cv:
+                host_text += f"Content View　{limited_text(cv, 80)}\n"
+            if le:
+                host_text += f"Lifecycle Environment　{limited_text(le, 80)}\n"
+
+        # Errata status (if available)
+        errata_status = host.get("errata_status")
+        if errata_status and isinstance(errata_status, list) and len(errata_status) > 0:
+            host_text += "\nパッチ適用可否\n"
+            for status in errata_status:
+                if not isinstance(status, dict):
+                    continue
+                rhsa_id = status.get("rhsa_id", "不明")
+                applicable = status.get("applicable")
+                installable = status.get("installable")
+
+                # Format status
+                if applicable is None:
+                    status_text = "適用可否不明（API取得失敗）"
+                elif applicable is False:
+                    status_text = "該当Errataなし"
+                elif installable is True:
+                    status_text = "適用可能"
+                elif installable is False:
+                    status_text = "現環境では適用不可"
+                else:
+                    status_text = "適用可否不明"
+
+                host_text += f"  {rhsa_id}　{status_text}\n"
+
+        # Satellite-specific tags (legacy, for backward compatibility)
         if source == "satellite":
             sat_tags = extract_satellite_tags(host.get("tags"))
-            if sat_tags.get("content_view"):
-                host_text += f"Content View　{limited_text(sat_tags['content_view'], 80)}\n"
-            if sat_tags.get("lifecycle_environment"):
-                host_text += f"Lifecycle Environment　{limited_text(sat_tags['lifecycle_environment'], 80)}\n"
             if sat_tags.get("organization"):
                 host_text += f"Organization　{limited_text(sat_tags['organization'], 80)}\n"
             if sat_tags.get("location"):
