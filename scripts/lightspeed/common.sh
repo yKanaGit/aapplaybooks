@@ -32,7 +32,7 @@ init_execution_timestamp() {
     export EXECUTION_START_TIME
 }
 
-# Logging functions
+# Logging functions (all output to stderr to avoid mixing with command output)
 log_message() {
     local level="$1"
     shift
@@ -44,7 +44,7 @@ log_message() {
         echo "[${timestamp}] [${level}] ${message}" >> "${LOG_FILE}"
     fi
 
-    echo -e "${message}"
+    echo -e "${message}" >&2
 }
 
 log_info() {
@@ -188,8 +188,52 @@ test_passwordless_sudo() {
     return 0
 }
 
-# Execute command on target host via bastion
-# Returns: stdout of the command
+# Execute READ-ONLY command on target host via bastion
+# This function ALWAYS executes (even in dry-run mode) for read-only operations
+# Returns: stdout of the command only (logs go to stderr)
+# Use for: version checks, configuration queries, status checks
+execute_remote_command_readonly() {
+    local bastion_user="$1"
+    local bastion_host="$2"
+    local bastion_port="$3"
+    local target_user="$4"
+    local target_host="$5"
+    local command="$6"
+    local use_sudo="${7:-false}"
+
+    local full_command="${command}"
+    if [[ "${use_sudo}" == "true" ]]; then
+        full_command="sudo -n bash -c $(printf '%q' "${command}")"
+    fi
+
+    local ssh_cmd="ssh -o BatchMode=yes -o ConnectTimeout=30 -o LogLevel=ERROR ${target_user}@${target_host} $(printf '%q' "${full_command}")"
+
+    local output
+    local exit_code
+
+    # Execute even in dry-run mode (read-only operations are safe)
+    output=$(ssh -p "${bastion_port}" \
+                 -o BatchMode=yes \
+                 -o ConnectTimeout=30 \
+                 -o LogLevel=ERROR \
+                 "${bastion_user}@${bastion_host}" \
+                 "${ssh_cmd}" 2>&1)
+    exit_code=$?
+
+    if [[ ${exit_code} -ne 0 ]]; then
+        log_error "Read-only command failed on ${target_host}: ${command}" >&2
+        return 1
+    fi
+
+    # Return only command output (no log messages)
+    echo "${output}"
+    return 0
+}
+
+# Execute command on target host via bastion (WRITE operations)
+# In dry-run mode, this function logs the planned operation but does NOT execute
+# Returns: stdout of the command only (logs go to stderr)
+# Use for: configuration changes, file modifications, service operations
 execute_remote_command() {
     local bastion_user="$1"
     local bastion_host="$2"
@@ -204,24 +248,31 @@ execute_remote_command() {
         full_command="sudo -n bash -c $(printf '%q' "${command}")"
     fi
 
-    local ssh_cmd="ssh -o BatchMode=yes -o ConnectTimeout=30 ${target_user}@${target_host} $(printf '%q' "${full_command}")"
+    local ssh_cmd="ssh -o BatchMode=yes -o ConnectTimeout=30 -o LogLevel=ERROR ${target_user}@${target_host} $(printf '%q' "${full_command}")"
 
     if is_dry_run; then
-        log_info "[DRY-RUN] Would execute on ${target_host}: ${command}"
+        log_info "[DRY-RUN] PLANNED: ${command}" >&2
+        log_info "[DRY-RUN] Target: ${target_host}" >&2
         return 0
     fi
 
     local output
-    if ! output=$(ssh -p "${bastion_port}" \
-                      -o BatchMode=yes \
-                      -o ConnectTimeout=30 \
-                      "${bastion_user}@${bastion_host}" \
-                      "${ssh_cmd}" 2>&1); then
-        log_error "Command failed on ${target_host}: ${command}"
-        log_error "Output: ${output}"
+    local exit_code
+
+    output=$(ssh -p "${bastion_port}" \
+                 -o BatchMode=yes \
+                 -o ConnectTimeout=30 \
+                 -o LogLevel=ERROR \
+                 "${bastion_user}@${bastion_host}" \
+                 "${ssh_cmd}" 2>&1)
+    exit_code=$?
+
+    if [[ ${exit_code} -ne 0 ]]; then
+        log_error "Command failed on ${target_host}: ${command}" >&2
         return 1
     fi
 
+    # Return only command output
     echo "${output}"
     return 0
 }

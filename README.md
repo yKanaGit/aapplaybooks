@@ -259,6 +259,15 @@ vi els-demo.env
 - 脆弱性評価完了の検出（Evaluatorサービス名、Inventory UUID、完了判定）
 - VMaaS同期完了の判定（UTC時刻、ログフォーマット、Webappリロード）
 - Grouper設定の状態検出とロールバック検証
-- SSH経由の複雑なコマンド実行  
+- SSH経由の複雑なコマンド実行
+
+**setup-lightspeed.sh 既知の制限事項**:
+- Phase 1 (precheck): 修正完了（参照系コマンドはdry-runでも実行、数値検証追加）
+- Phase 2以降: 一部のスクリプトで参照系と変更系の分離が未完了
+  - setup-satellite.sh: DNS設定、Registry認証、コンテナ操作、satellite-installer
+  - setup-insights-client.sh: insights-client インストール・登録
+  - sync-vulnerability.sh: VMaaS同期、Hammer設定
+  - verify.sh: 検証ロジック
+- 次回実環境テスト後に完全対応予定  
 ⏳ **Workflow統合**: 承認フローとパッチ適用の統合  
 ⏳ **ELS CVE検知**: RHEL 7 ELS環境での脆弱性評価（制限事項あり、[ELS検証レポート](docs/els-vulnerability-investigation.md)参照）

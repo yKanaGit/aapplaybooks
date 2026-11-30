@@ -16,13 +16,13 @@ check_satellite_version() {
     log_step "Checking Satellite version"
 
     local version
-    version=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    version=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                      "${satellite_user}" "${satellite_host}" \
                                      "rpm -q satellite --qf '%{VERSION}' 2>/dev/null || echo 'unknown'" "false")
 
     if [[ "${version}" == "unknown" ]]; then
         log_warn "Satellite package not found, checking katello-common"
-        version=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+        version=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                          "${satellite_user}" "${satellite_host}" \
                                          "rpm -q katello-common --qf '%{VERSION}' 2>/dev/null || echo 'unknown'" "false")
     fi
@@ -48,7 +48,7 @@ check_os_version() {
     log_step "Checking OS version"
 
     local os_version
-    os_version=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    os_version=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                         "${satellite_user}" "${satellite_host}" \
                                         "cat /etc/redhat-release" "false")
 
@@ -68,25 +68,25 @@ check_system_resources() {
     log_step "Checking system resources"
 
     local cpu_count
-    cpu_count=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    cpu_count=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                        "${satellite_user}" "${satellite_host}" \
                                        "nproc" "false")
     log_info "CPU count: ${cpu_count}"
 
     local mem_total
-    mem_total=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    mem_total=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                        "${satellite_user}" "${satellite_host}" \
                                        "free -h | grep Mem: | awk '{print \$2}'" "false")
     log_info "Total memory: ${mem_total}"
 
     local disk_free
-    disk_free=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    disk_free=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                        "${satellite_user}" "${satellite_host}" \
                                        "df -h / | tail -1 | awk '{print \$4}'" "false")
     log_info "Disk free (root): ${disk_free}"
 
     local var_free
-    var_free=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    var_free=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                       "${satellite_user}" "${satellite_host}" \
                                       "df -h /var | tail -1 | awk '{print \$4}'" "false")
     log_info "Disk free (/var): ${var_free}"
@@ -106,7 +106,7 @@ get_satellite_fqdn() {
     log_step "Getting Satellite FQDN"
 
     local fqdn
-    fqdn=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    fqdn=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                   "${satellite_user}" "${satellite_host}" \
                                   "hostname -f" "false")
 
@@ -126,7 +126,7 @@ get_primary_ipv4() {
     log_step "Getting primary IPv4 address"
 
     local ipv4
-    ipv4=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    ipv4=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                   "${satellite_user}" "${satellite_host}" \
                                   "hostname -I | awk '{print \$1}'" "false")
 
@@ -151,7 +151,7 @@ check_podman_network_backend() {
     log_step "Checking Podman network backend"
 
     local backend
-    backend=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    backend=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                      "${satellite_user}" "${satellite_host}" \
                                      "podman info --format '{{.Host.NetworkBackend}}' 2>/dev/null || echo 'unknown'" "false")
 
@@ -182,7 +182,7 @@ check_iop_installation() {
     log_step "Checking IOP installation status"
 
     local iop_packages
-    iop_packages=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    iop_packages=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                           "${satellite_user}" "${satellite_host}" \
                                           "rpm -qa | grep -E 'foreman-iop|satellite-iop' | sort" "false" || echo "")
 
@@ -212,9 +212,16 @@ check_iop_containers() {
     log_step "Checking IOP container status"
 
     local container_count
-    container_count=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    container_count=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                              "${satellite_user}" "${satellite_host}" \
                                              "sudo -n podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | grep -c iop || echo 0" "false")
+
+    # Validate that container_count is a number
+    if ! [[ "${container_count}" =~ ^[0-9]+$ ]]; then
+        log_error "Failed to get container count (got: '${container_count}')"
+        echo "0"
+        return 1
+    fi
 
     if [[ "${container_count}" -eq 0 ]]; then
         log_info "No IOP containers running"
@@ -225,7 +232,7 @@ check_iop_containers() {
     log_success "IOP containers running: ${container_count}"
 
     local container_list
-    container_list=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    container_list=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                             "${satellite_user}" "${satellite_host}" \
                                             "sudo -n podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | grep iop | sort" "false" || echo "")
 
@@ -251,7 +258,7 @@ check_network_connectivity() {
 
     log_step "Checking connectivity to ${target_host}:${target_port}"
 
-    if execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    if execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                "${satellite_user}" "${satellite_host}" \
                                "timeout 10 bash -c '</dev/tcp/${target_host}/${target_port}' 2>/dev/null" "false" > /dev/null 2>&1; then
         log_success "Connectivity to ${target_host}:${target_port} OK"
@@ -273,7 +280,7 @@ check_satellite_installer_options() {
     log_step "Checking satellite-installer for --enable-iop option"
 
     # Check if --enable-iop option exists (without running --full-help to avoid password exposure)
-    if execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    if execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                "${satellite_user}" "${satellite_host}" \
                                "sudo -n satellite-installer --help 2>&1 | grep -q -- '--enable-iop'" "false" > /dev/null 2>&1; then
         log_success "satellite-installer supports --enable-iop option"
@@ -302,7 +309,7 @@ check_hammer_cli() {
     fi
 
     local hammer_version
-    hammer_version=$(execute_remote_command "${bastion_user}" "${bastion_host}" "${bastion_port}" \
+    hammer_version=$(execute_remote_command_readonly "${bastion_user}" "${bastion_host}" "${bastion_port}" \
                                             "${satellite_user}" "${satellite_host}" \
                                             "hammer --version 2>&1 | head -1" "false")
 
