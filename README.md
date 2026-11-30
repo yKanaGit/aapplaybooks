@@ -136,11 +136,28 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
    ```
 
    シンプル版の特徴：
-   - 動作確認済みの手動手順をベースにした実装（336行）
+   - 動作確認済みの手動手順をベースにした実装
    - 設定ファイル必須（対話入力は最小限）
    - エラー時は停止（複雑なリトライなし）
    - JSONレポートなし、ログは標準エラー出力
    - 再実行時の重複防止（DNS、Registry、IoP）
+   - **複数ホスト対応**：Insights Client を複数のRHELホストに一括インストール・登録可能
+
+   **複数ホスト設定例**（lightspeed.env）：
+   ```bash
+   # Insights Client を node1, node2, node3 にインストール
+   INSIGHTS_INSTALL_HOSTS="node1 node2 node3"
+   
+   # node1, node2 のみ Satellite 経由で Insights に登録
+   # (node3 はインストールのみ、登録はスキップ)
+   INSIGHTS_REGISTER_HOSTS="node1 node2"
+   
+   # 管理対象ホストのSSHユーザーとドメイン
+   INSIGHTS_SSH_USER="ec2-user"
+   INSIGHTS_HOST_DOMAIN="example.com"
+   ```
+
+   後方互換性：既存の`NODE1_*`変数のみの設定でも動作します（単一ホストモード）
 
    **既存版（詳細な事前チェック・検証が必要な場合）:**
 

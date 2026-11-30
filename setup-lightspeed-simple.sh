@@ -55,12 +55,55 @@ echo "Loading configuration from ${CONFIG_FILE}" >&2
 source "${CONFIG_FILE}"
 
 # Validate required variables
-for var in BASTION_USER BASTION_HOST BASTION_PORT SATELLITE_USER SATELLITE_HOST NODE1_USER NODE1_HOST NODE1_HOSTNAME; do
+for var in BASTION_USER BASTION_HOST BASTION_PORT SATELLITE_USER SATELLITE_HOST; do
     if [[ -z "${!var:-}" ]]; then
         echo "Error: Required variable ${var} not set in ${CONFIG_FILE}" >&2
         exit 1
     fi
 done
+
+# Backward compatibility: Use INSIGHTS_* variables if set, otherwise fall back to NODE1_*
+if [[ -z "${INSIGHTS_INSTALL_HOSTS:-}" ]]; then
+    # Legacy mode: Use NODE1_* variables
+    if [[ -z "${NODE1_USER:-}" ]] || [[ -z "${NODE1_HOST:-}" ]] || [[ -z "${NODE1_HOSTNAME:-}" ]]; then
+        echo "Error: Either INSIGHTS_* or NODE1_* variables must be set in ${CONFIG_FILE}" >&2
+        exit 1
+    fi
+    INSIGHTS_INSTALL_HOSTS="node1"
+    INSIGHTS_REGISTER_HOSTS="node1"
+    INSIGHTS_SSH_USER="${NODE1_USER}"
+    # Extract domain from NODE1_HOSTNAME
+    INSIGHTS_HOST_DOMAIN="${NODE1_HOSTNAME#*.}"
+    echo "Using legacy NODE1_* configuration (single host mode)" >&2
+else
+    # Validate Insights configuration
+    if [[ -z "${INSIGHTS_SSH_USER:-}" ]] || [[ -z "${INSIGHTS_HOST_DOMAIN:-}" ]]; then
+        echo "Error: INSIGHTS_SSH_USER and INSIGHTS_HOST_DOMAIN must be set when using INSIGHTS_INSTALL_HOSTS" >&2
+        exit 1
+    fi
+
+    # Set default for INSIGHTS_REGISTER_HOSTS if not specified
+    INSIGHTS_REGISTER_HOSTS="${INSIGHTS_REGISTER_HOSTS:-${INSIGHTS_INSTALL_HOSTS}}"
+
+    # Validate that all register hosts are in install hosts
+    for reg_host in ${INSIGHTS_REGISTER_HOSTS}; do
+        found=false
+        for inst_host in ${INSIGHTS_INSTALL_HOSTS}; do
+            if [[ "${reg_host}" == "${inst_host}" ]]; then
+                found=true
+                break
+            fi
+        done
+        if ! ${found}; then
+            echo "Error: Register host '${reg_host}' is not in INSIGHTS_INSTALL_HOSTS" >&2
+            exit 1
+        fi
+    done
+
+    echo "Using multi-host Insights configuration:" >&2
+    echo "  Install: ${INSIGHTS_INSTALL_HOSTS}" >&2
+    echo "  Register: ${INSIGHTS_REGISTER_HOSTS}" >&2
+fi
 
 # Execute command on remote host via bastion
 # Output: stdout only (errors go to stderr)
@@ -93,13 +136,15 @@ if [[ "${MODE}" == "precheck" ]]; then
         exit 1
     fi
 
-    echo "Testing SSH connection to node1..." >&2
-    if ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "echo 'SSH OK'" >/dev/null; then
-        echo "✓ node1 SSH connection OK" >&2
-    else
-        echo "✗ Failed to connect to node1" >&2
-        exit 1
-    fi
+    echo "Testing SSH connection to managed hosts..." >&2
+    for host in ${INSIGHTS_INSTALL_HOSTS}; do
+        if ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "echo 'SSH OK'" >/dev/null; then
+            echo "✓ ${host} SSH connection OK" >&2
+        else
+            echo "✗ Failed to connect to ${host}" >&2
+            exit 1
+        fi
+    done
 
     echo "Checking sudo permission on Satellite..." >&2
     if ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "id -u" | grep -q "^0$"; then
@@ -359,72 +404,136 @@ fi
 
 echo "" >&2
 
-# Phase 5: Setup Insights Client on node1
-echo "=== Phase 5: Setup Insights Client on node1 ===" >&2
-
-# Set Satellite host parameter
-echo "Configuring Satellite host parameter..." >&2
-ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-    # Set parameter (try with --parameter-type first, fallback without)
-    if ! hammer host set-parameter \
-        --host ${NODE1_HOSTNAME} \
-        --name host_registration_insights \
-        --parameter-type boolean \
-        --value true 2>/dev/null; then
-        hammer host set-parameter \
-            --host ${NODE1_HOSTNAME} \
-            --name host_registration_insights \
-            --value true
-    fi
-"
-echo "✓ Host parameter configured" >&2
-
-# Check if insights-client is installed
-echo "Checking insights-client on node1..." >&2
-if ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "rpm -q insights-client >/dev/null 2>&1"; then
-    installed=$(ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "rpm -q insights-client")
-    echo "✓ insights-client already installed: ${installed}" >&2
-else
-    echo "Installing insights-client..." >&2
-    ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "yum install -y insights-client"
-    echo "✓ insights-client installed" >&2
-fi
-
-# Check registration status
-echo "Checking Insights registration..." >&2
-reg_status=$(ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "insights-client --status 2>&1 | head -3" || echo "unknown")
-
-if echo "${reg_status}" | grep -q "System is registered"; then
-    echo "✓ Already registered to Insights" >&2
-else
-    echo "Registering to Insights via Satellite..." >&2
-    ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "insights-client --register"
-    echo "✓ Insights registration completed" >&2
-fi
-
-# Send initial data
-echo "Sending data to Insights..." >&2
-ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "insights-client"
-echo "✓ Initial Insights data sent" >&2
-
+# Phase 5: Setup Insights Client on managed hosts
+echo "=== Phase 5: Setup Insights Client on managed hosts ===" >&2
 echo "" >&2
+
+# Process each host in INSIGHTS_INSTALL_HOSTS
+for host in ${INSIGHTS_INSTALL_HOSTS}; do
+    host_fqdn="${host}.${INSIGHTS_HOST_DOMAIN}"
+
+    echo "--- Processing ${host} (${host_fqdn}) ---" >&2
+
+    # Check if this host should be registered
+    should_register=false
+    for reg_host in ${INSIGHTS_REGISTER_HOSTS}; do
+        if [[ "${host}" == "${reg_host}" ]]; then
+            should_register=true
+            break
+        fi
+    done
+
+    # Step 1: Check SSH connectivity and sudo
+    echo "Checking SSH connection to ${host}..." >&2
+    if ! ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "echo 'SSH OK'" >/dev/null 2>&1; then
+        echo "✗ Failed to connect to ${host}, skipping" >&2
+        continue
+    fi
+    echo "✓ SSH connection OK" >&2
+
+    if ! ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "id -u" | grep -q "^0$"; then
+        echo "✗ sudo permission failed on ${host}, skipping" >&2
+        continue
+    fi
+    echo "✓ sudo permission OK" >&2
+
+    # Step 2: Check and install insights-client
+    echo "Checking insights-client on ${host}..." >&2
+    if ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "rpm -q insights-client >/dev/null 2>&1"; then
+        installed=$(ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "rpm -q insights-client")
+        echo "✓ insights-client already installed: ${installed}" >&2
+    else
+        echo "Installing insights-client on ${host}..." >&2
+        ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "yum install -y insights-client" >/dev/null
+        echo "✓ insights-client installed" >&2
+    fi
+
+    # Step 3: Registration (only for hosts in INSIGHTS_REGISTER_HOSTS)
+    if ${should_register}; then
+        echo "Configuring registration for ${host}..." >&2
+
+        # Set Satellite host parameter
+        ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+            # Set parameter (try with --parameter-type first, fallback without)
+            if ! hammer host set-parameter \
+                --host ${host_fqdn} \
+                --name host_registration_insights \
+                --parameter-type boolean \
+                --value true 2>/dev/null; then
+                hammer host set-parameter \
+                    --host ${host_fqdn} \
+                    --name host_registration_insights \
+                    --value true
+            fi
+        " >/dev/null
+        echo "✓ Satellite host parameter configured" >&2
+
+        # Check registration status
+        reg_status=$(ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "insights-client --status 2>&1 | head -3" || echo "unknown")
+
+        if echo "${reg_status}" | grep -q "System is registered"; then
+            echo "✓ Already registered to Insights" >&2
+        else
+            echo "Registering ${host} to Insights via Satellite..." >&2
+            ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "insights-client --register" >/dev/null
+            echo "✓ Insights registration completed" >&2
+        fi
+
+        # Send initial data
+        echo "Sending data to Insights from ${host}..." >&2
+        ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "insights-client" >/dev/null
+        echo "✓ Initial Insights data sent" >&2
+    else
+        echo "⊘ Registration skipped (not in INSIGHTS_REGISTER_HOSTS)" >&2
+    fi
+
+    echo "" >&2
+done
 
 # Final Verification
 echo "=== Final Verification ===" >&2
+echo "" >&2
 
 echo "Checking IoP services..." >&2
 iop_containers=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-    podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | grep -c iop
+    podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | { grep iop || true; } | wc -l
 ")
+iop_containers=$(echo "${iop_containers}" | tr -d ' ')
 echo "✓ IoP containers running: ${iop_containers}" >&2
 
-echo "Checking Insights Client status..." >&2
-insights_status=$(ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "
-    insights-client --status 2>&1 | head -3
-")
-echo "${insights_status}" >&2
-
 echo "" >&2
+echo "Checking Insights Client status on managed hosts..." >&2
+for host in ${INSIGHTS_INSTALL_HOSTS}; do
+    echo "--- ${host} ---" >&2
+
+    # Check if host is in register list
+    should_register=false
+    for reg_host in ${INSIGHTS_REGISTER_HOSTS}; do
+        if [[ "${host}" == "${reg_host}" ]]; then
+            should_register=true
+            break
+        fi
+    done
+
+    # Check installation
+    if ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "rpm -q insights-client >/dev/null 2>&1"; then
+        installed=$(ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "rpm -q insights-client" 2>/dev/null || echo "unknown")
+        echo "  Install: ${installed}" >&2
+    else
+        echo "  Install: Not installed" >&2
+    fi
+
+    # Check registration (only for register hosts)
+    if ${should_register}; then
+        reg_status=$(ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "insights-client --status 2>&1 | grep -E 'System is registered|not registered' | head -1" 2>/dev/null || echo "unknown")
+        echo "  Registration: ${reg_status}" >&2
+    else
+        echo "  Registration: SKIP (not in INSIGHTS_REGISTER_HOSTS)" >&2
+    fi
+
+    echo "" >&2
+done
+
 echo "=== Setup Complete ===" >&2
 echo "" >&2
 echo "Next steps:" >&2
