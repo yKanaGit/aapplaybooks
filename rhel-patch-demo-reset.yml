@@ -457,25 +457,36 @@
           ansible.builtin.command:
             argv:
               - yum
+              - --showduplicates
               - list
-              - available
-              - curl-7.29.0-59.el7_9.1
-              - libcurl-7.29.0-59.el7_9.1
+              - curl.x86_64
+              - libcurl.x86_64
           environment:
             LC_ALL: C
           register: yum_available
           changed_when: false
-          failed_when: false
+          failed_when: yum_available.rc != 0
+
+        - name: Check for curl old version in yum output
+          ansible.builtin.set_fact:
+            _curl_old_found: "{{ yum_available.stdout_lines | select('search', '^curl\\.x86_64\\s+7\\.29\\.0-59\\.el7_9\\.1') | list | length > 0 }}"
+
+        - name: Check for libcurl old version in yum output
+          ansible.builtin.set_fact:
+            _libcurl_old_found: "{{ yum_available.stdout_lines | select('search', '^libcurl\\.x86_64\\s+7\\.29\\.0-59\\.el7_9\\.1') | list | length > 0 }}"
 
         - name: Validate old versions available
           ansible.builtin.assert:
             that:
-              - "'curl-7.29.0-59.el7_9.1.x86_64' in yum_available.stdout"
-              - "'libcurl-7.29.0-59.el7_9.1.x86_64' in yum_available.stdout"
+              - _curl_old_found | bool
+              - _libcurl_old_found | bool
             fail_msg: |-
               Old RPM versions not available in repository:
-              Expected: curl-7.29.0-59.el7_9.1.x86_64, libcurl-7.29.0-59.el7_9.1.x86_64
-              yum list output: {{ yum_available.stdout }}
+              Expected: curl.x86_64 7.29.0-59.el7_9.1, libcurl.x86_64 7.29.0-59.el7_9.1
+              curl found: {{ _curl_old_found }}
+              libcurl found: {{ _libcurl_old_found }}
+              yum list output:
+              {{ yum_available.stdout }}
 
         - name: Downgrade curl and libcurl
           ansible.builtin.command:
@@ -483,8 +494,8 @@
               - yum
               - -y
               - downgrade
-              - curl-7.29.0-59.el7_9.1
-              - libcurl-7.29.0-59.el7_9.1
+              - curl-7.29.0-59.el7_9.1.x86_64
+              - libcurl-7.29.0-59.el7_9.1.x86_64
           environment:
             LC_ALL: C
           register: rpm_downgrade
