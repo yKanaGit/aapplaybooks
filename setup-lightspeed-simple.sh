@@ -64,6 +64,7 @@ done
 
 # Execute command on remote host via bastion
 # Output: stdout only (errors go to stderr)
+# Uses stdin to pass script to avoid quoting issues with awk, grep, variables
 ssh_exec() {
     local target_user="$1"
     local target_host="$2"
@@ -73,11 +74,11 @@ ssh_exec() {
         -o BatchMode=yes \
         -o LogLevel=ERROR \
         "${BASTION_USER}@${BASTION_HOST}" \
-        ssh -o BatchMode=yes -o LogLevel=ERROR "${target_user}@${target_host}" \
-        "'sudo bash <<'EOF'
+        bash -s <<EOF
+ssh -o BatchMode=yes -o LogLevel=ERROR "${target_user}@${target_host}" 'sudo -n bash -s' <<'REMOTE_END'
 ${command}
+REMOTE_END
 EOF
-'"
 }
 
 # === PRECHECK MODE ===
@@ -110,13 +111,22 @@ if [[ "${MODE}" == "precheck" ]]; then
 
     echo "Checking Satellite version..." >&2
     sat_version=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "rpm -q satellite --qf '%{VERSION}'")
+    if [[ -z "${sat_version}" ]]; then
+        echo "✗ Failed to get Satellite version" >&2
+        exit 1
+    fi
     echo "✓ Satellite version: ${sat_version}" >&2
 
     echo "Checking system resources..." >&2
-    resources=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-        echo CPU:\$(nproc) MEM:\$(free -h | awk '/^Mem:/{print \$2}') DISK:\$(df -h / | awk 'NR==2{print \$4}')
-    ")
-    echo "✓ Resources: ${resources}" >&2
+    cpu_count=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "nproc")
+    mem_total=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "free -h | awk '/^Mem:/ {print \$2}'")
+    disk_free=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "df -h / | awk 'NR==2 {print \$4}'")
+
+    if [[ -z "${cpu_count}" ]] || [[ -z "${mem_total}" ]] || [[ -z "${disk_free}" ]]; then
+        echo "✗ Failed to get system resources" >&2
+        exit 1
+    fi
+    echo "✓ Resources: CPU:${cpu_count} MEM:${mem_total} DISK:${disk_free}" >&2
 
     echo "Checking Podman network backend..." >&2
     backend=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "podman info --format='{{.Host.NetworkBackend}}'")
@@ -134,6 +144,11 @@ if [[ "${MODE}" == "precheck" ]]; then
 fi
 
 # === SETUP MODE ===
+if [[ "${MODE}" != "setup" ]]; then
+    echo "Error: Invalid mode '${MODE}'. Use 'setup' or 'precheck'" >&2
+    exit 1
+fi
+
 echo "=== Lightspeed on-premises Simple Setup ===" >&2
 echo "" >&2
 
@@ -207,15 +222,25 @@ else
     read -r -s -p "Password: " rh_password
     echo "" >&2
 
-    # Login on Satellite
+    # Login on Satellite using stdin to avoid password in command line
     ssh -p "${BASTION_PORT}" \
         -o BatchMode=yes \
         -o LogLevel=ERROR \
         "${BASTION_USER}@${BASTION_HOST}" \
-        ssh -o BatchMode=yes -o LogLevel=ERROR "${SATELLITE_USER}@${SATELLITE_HOST}" \
-        "'echo \"${rh_password}\" | sudo podman login --authfile /etc/foreman/registry-auth.json --username \"${rh_username}\" --password-stdin registry.redhat.io'"
+        bash -s <<EOF
+ssh -o BatchMode=yes -o LogLevel=ERROR "${SATELLITE_USER}@${SATELLITE_HOST}" 'sudo -n bash -s' <<'REMOTE_END'
+mkdir -p /etc/foreman
+echo '${rh_password}' | podman login --authfile /etc/foreman/registry-auth.json --username '${rh_username}' --password-stdin registry.redhat.io
+chmod 600 /etc/foreman/registry-auth.json
+REMOTE_END
+EOF
 
-    echo "✓ Registry authentication configured" >&2
+    if [[ $? -eq 0 ]]; then
+        echo "✓ Registry authentication configured" >&2
+    else
+        echo "✗ Registry authentication failed" >&2
+        exit 1
+    fi
 fi
 
 echo "" >&2
@@ -258,16 +283,57 @@ echo "" >&2
 
 # Phase 4: Sync Vulnerability Data
 echo "=== Phase 4: Sync Vulnerability Data ===" >&2
-echo "Triggering VMaaS sync..." >&2
 
+# Start CVE map download service
+echo "Starting CVE map download..." >&2
+ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+    systemctl start iop-cvemap-download.service
+"
+
+# Wait for CVE map download to complete
+echo "Waiting for CVE map download (max 2 minutes)..." >&2
+max_wait=120
+elapsed=0
+while (( elapsed < max_wait )); do
+    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-cvemap-download.service" || echo "inactive")
+    if [[ "${service_status}" == "inactive" ]]; then
+        echo "✓ CVE map download completed" >&2
+        break
+    fi
+    sleep 5
+    elapsed=$((elapsed + 5))
+done
+
+# Start VMaaS sync service
+echo "Starting VMaaS vulnerability sync..." >&2
 ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
     systemctl start iop-service-vuln-vmaas-sync.service
 "
 
-echo "Waiting for sync to complete (30 seconds)..." >&2
-sleep 30
+# Wait for VMaaS sync to complete
+echo "Waiting for VMaaS sync (max 5 minutes)..." >&2
+max_wait=300
+elapsed=0
+while (( elapsed < max_wait )); do
+    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-service-vuln-vmaas-sync.service" || echo "inactive")
+    if [[ "${service_status}" == "inactive" ]]; then
+        # Check exit status
+        exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value" || echo "unknown")
+        if [[ "${exit_code}" == "0" ]]; then
+            echo "✓ VMaaS sync completed successfully" >&2
+        else
+            echo "✓ VMaaS sync service finished (exit: ${exit_code})" >&2
+        fi
+        break
+    fi
+    sleep 10
+    elapsed=$((elapsed + 10))
+done
 
-echo "✓ Vulnerability data sync triggered" >&2
+if (( elapsed >= max_wait )); then
+    echo "⚠ VMaaS sync still running after ${max_wait}s, continuing..." >&2
+fi
+
 echo "" >&2
 
 # Phase 5: Setup Insights Client on node1
@@ -276,39 +342,49 @@ echo "=== Phase 5: Setup Insights Client on node1 ===" >&2
 # Set Satellite host parameter
 echo "Configuring Satellite host parameter..." >&2
 ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-    hammer host set-parameter \
+    # Set parameter (try with --parameter-type first, fallback without)
+    if ! hammer host set-parameter \
         --host ${NODE1_HOSTNAME} \
         --name host_registration_insights \
         --parameter-type boolean \
-        --value true 2>/dev/null || \
-    hammer host set-parameter \
-        --host ${NODE1_HOSTNAME} \
-        --name host_registration_insights \
-        --value true
+        --value true 2>/dev/null; then
+        hammer host set-parameter \
+            --host ${NODE1_HOSTNAME} \
+            --name host_registration_insights \
+            --value true
+    fi
 "
 echo "✓ Host parameter configured" >&2
 
-# Install and register insights-client
-echo "Setting up insights-client on node1..." >&2
-ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "
-    # Install if not present
-    if ! rpm -q insights-client >/dev/null 2>&1; then
-        yum install -y insights-client
-    fi
+# Check if insights-client is installed
+echo "Checking insights-client on node1..." >&2
+installed=$(ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "rpm -q insights-client 2>/dev/null || echo 'not-installed'")
 
-    # Check registration status
-    if insights-client --status 2>&1 | grep -q 'System is registered'; then
-        echo 'Already registered'
-    else
-        # Register
-        insights-client --register
-    fi
+if [[ "${installed}" == "not-installed" ]]; then
+    echo "Installing insights-client..." >&2
+    ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "yum install -y insights-client"
+    echo "✓ insights-client installed" >&2
+else
+    echo "✓ insights-client already installed: ${installed}" >&2
+fi
 
-    # Send data
-    insights-client
-"
+# Check registration status
+echo "Checking Insights registration..." >&2
+reg_status=$(ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "insights-client --status 2>&1 | head -3" || echo "unknown")
 
-echo "✓ Insights Client configured on node1" >&2
+if echo "${reg_status}" | grep -q "System is registered"; then
+    echo "✓ Already registered to Insights" >&2
+else
+    echo "Registering to Insights via Satellite..." >&2
+    ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "insights-client --register"
+    echo "✓ Insights registration completed" >&2
+fi
+
+# Send initial data
+echo "Sending data to Insights..." >&2
+ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "insights-client"
+echo "✓ Initial Insights data sent" >&2
+
 echo "" >&2
 
 # Final Verification
