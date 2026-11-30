@@ -41,7 +41,7 @@
 
     - name: Get Content View information
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_views?search=name%3D%22{{ content_view_name }}%22&organization_id={{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views?search=name%3D%22{{ content_view_name }}%22&organization_id={{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -82,7 +82,7 @@
 
     - name: Get Content View Version information
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_views/{{ _cv_id }}/content_view_versions?version={{ content_view_version }}"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ content_view_version }}"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -127,7 +127,7 @@
 
     - name: Get Lifecycle Environment information
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/organizations/{{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}/environments?search=name%3D%22{{ target_lifecycle_environment }}%22"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/organizations/{{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}/environments?search=name%3D%22{{ target_lifecycle_environment }}%22"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -203,7 +203,7 @@
       block:
         - name: Promote Content View Version to Lifecycle Environment
           ansible.builtin.uri:
-            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_view_versions/{{ _cvv_id }}/promote"
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _cvv_id }}/promote"
             method: POST
             user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
             password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -277,7 +277,7 @@
 
         - name: Verify promotion result
           ansible.builtin.uri:
-            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_views/{{ _cv_id }}/content_view_versions?version={{ content_view_version }}"
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ content_view_version }}"
             method: GET
             user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
             password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"

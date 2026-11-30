@@ -17,7 +17,7 @@ Content View名からIDを取得します。
 
 ```bash
 curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/content_views?search=name%3D%22RHEL7-Patch-Demo%22&organization_id=${SATELLITE_ORG_ID}" \
+  "${SATELLITE_URL}/katello/api/content_views?search=name%3D%22RHEL7-Patch-Demo%22&organization_id=${SATELLITE_ORG_ID}" \
   | python3 -m json.tool
 ```
 
@@ -49,12 +49,12 @@ curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
 ```bash
 # Content View ID取得
 CV_ID=$(curl -sk -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/content_views?search=name%3D%22RHEL7-Patch-Demo%22&organization_id=${SATELLITE_ORG_ID}" \
+  "${SATELLITE_URL}/katello/api/content_views?search=name%3D%22RHEL7-Patch-Demo%22&organization_id=${SATELLITE_ORG_ID}" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['results'][0]['id'])")
 
 # Content View Version取得
 curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/content_views/${CV_ID}/content_view_versions?version=4.0" \
+  "${SATELLITE_URL}/katello/api/content_views/${CV_ID}/content_view_versions?version=4.0" \
   | python3 -m json.tool
 ```
 
@@ -100,7 +100,7 @@ Lifecycle Environment名からIDを取得します。
 
 ```bash
 curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/organizations/${SATELLITE_ORG_ID}/environments?search=name%3D%22RHEL7_QA%22" \
+  "${SATELLITE_URL}/katello/api/organizations/${SATELLITE_ORG_ID}/environments?search=name%3D%22RHEL7_QA%22" \
   | python3 -m json.tool
 ```
 
@@ -129,12 +129,12 @@ curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
 ```bash
 # Content View Version ID取得
 CVV_ID=$(curl -sk -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/content_views/${CV_ID}/content_view_versions?version=4.0" \
+  "${SATELLITE_URL}/katello/api/content_views/${CV_ID}/content_view_versions?version=4.0" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['results'][0]['id'])")
 
 # Lifecycle Environment ID取得
 ENV_ID=$(curl -sk -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/organizations/${SATELLITE_ORG_ID}/environments?search=name%3D%22RHEL7_QA%22" \
+  "${SATELLITE_URL}/katello/api/organizations/${SATELLITE_ORG_ID}/environments?search=name%3D%22RHEL7_QA%22" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['results'][0]['id'])")
 
 # 昇格実行
@@ -142,7 +142,7 @@ curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
   -H "Content-Type: application/json" \
   -X POST \
   -d "{\"environment_ids\": [${ENV_ID}], \"force\": false}" \
-  "${SATELLITE_URL}/api/content_view_versions/${CVV_ID}/promote" \
+  "${SATELLITE_URL}/katello/api/content_view_versions/${CVV_ID}/promote" \
   | python3 -m json.tool
 ```
 
@@ -207,7 +207,7 @@ curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
 ```bash
 # Content View Version情報を再取得
 curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/content_views/${CV_ID}/content_view_versions?version=4.0" \
+  "${SATELLITE_URL}/katello/api/content_views/${CV_ID}/content_view_versions?version=4.0" \
   | python3 -m json.tool
 
 # environments配列に "name": "RHEL7_QA" が含まれることを確認
@@ -237,7 +237,7 @@ curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
 ```yaml
 - name: Get Content View information
   ansible.builtin.uri:
-    url: "{{ satellite_url }}/api/content_views?search=name=\"{{ content_view_name }}\"&organization_id={{ org_id }}"
+    url: "{{ satellite_url }}/katello/api/content_views?search=name=\"{{ content_view_name }}\"&organization_id={{ org_id }}"
     method: GET
     user: "{{ satellite_username }}"
     password: "{{ satellite_password }}"
