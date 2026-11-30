@@ -1,0 +1,337 @@
+---
+- name: Promote Satellite Content View to Lifecycle Environment
+  hosts: localhost
+  gather_facts: false
+  connection: local
+
+  vars:
+    # Survey variables (can be overridden in Job Template)
+    content_view_name: "RHEL7-Patch-Demo"
+    content_view_version: "4.0"
+    target_lifecycle_environment: "RHEL7_QA"
+    promote_mode: "dry-run"  # dry-run or promote
+
+    # Task polling settings
+    task_poll_interval: 5  # seconds
+    task_timeout: 600  # seconds (10 minutes)
+
+  tasks:
+    - name: Validate Satellite API credentials
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'SATELLITE_URL') | length > 0
+          - lookup('env', 'SATELLITE_USERNAME') | length > 0
+          - lookup('env', 'SATELLITE_PASSWORD') | length > 0
+          - lookup('env', 'SATELLITE_ORGANIZATION_ID') | length > 0
+        fail_msg: "Satellite API credentials are not configured"
+
+    - name: Validate input parameters
+      ansible.builtin.assert:
+        that:
+          - content_view_name == "RHEL7-Patch-Demo"
+          - content_view_version == "4.0"
+          - target_lifecycle_environment == "RHEL7_QA"
+          - promote_mode in ["dry-run", "promote"]
+        fail_msg: |-
+          Invalid parameters detected:
+          Content View: {{ content_view_name }} (must be RHEL7-Patch-Demo)
+          Version: {{ content_view_version }} (must be 4.0)
+          Environment: {{ target_lifecycle_environment }} (must be RHEL7_QA)
+          Mode: {{ promote_mode }} (must be dry-run or promote)
+
+    - name: Get Content View information
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_views?search=name%3D%22{{ content_view_name }}%22&organization_id={{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: cv_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Validate Content View exists
+      ansible.builtin.assert:
+        that:
+          - cv_response.json.results is defined
+          - cv_response.json.results | length == 1
+          - cv_response.json.results[0].name == content_view_name
+          - cv_response.json.results[0].organization.id | string == lookup('env', 'SATELLITE_ORGANIZATION_ID')
+        fail_msg: |-
+          Content View not found or organization mismatch:
+          Search: name="{{ content_view_name }}"
+          Results: {{ cv_response.json.results | default([]) | length }}
+          Expected Organization ID: {{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}
+
+    - name: Extract Content View ID
+      ansible.builtin.set_fact:
+        _cv_id: "{{ cv_response.json.results[0].id }}"
+        _cv_org_id: "{{ cv_response.json.results[0].organization.id }}"
+
+    - name: Display Content View information
+      ansible.builtin.debug:
+        msg: |-
+          Content View found:
+          Name: {{ content_view_name }}
+          ID: {{ _cv_id }}
+          Organization ID: {{ _cv_org_id }}
+
+    - name: Get Content View Version information
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_views/{{ _cv_id }}/content_view_versions?version={{ content_view_version }}"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: cvv_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Validate Content View Version exists
+      ansible.builtin.assert:
+        that:
+          - cvv_response.json.results is defined
+          - cvv_response.json.results | length == 1
+          - cvv_response.json.results[0].version == content_view_version
+        fail_msg: |-
+          Content View Version not found:
+          Content View: {{ content_view_name }}
+          Version: {{ content_view_version }}
+          Results: {{ cvv_response.json.results | default([]) | length }}
+
+    - name: Extract Content View Version information
+      ansible.builtin.set_fact:
+        _cvv_id: "{{ cvv_response.json.results[0].id }}"
+        _cvv_environments: "{{ cvv_response.json.results[0].environments }}"
+
+    - name: Check if already promoted to target environment
+      ansible.builtin.set_fact:
+        _already_promoted: "{{ target_lifecycle_environment in (_cvv_environments | map(attribute='name') | list) }}"
+
+    - name: Display Content View Version information
+      ansible.builtin.debug:
+        msg: |-
+          Content View Version found:
+          Version: {{ content_view_version }}
+          ID: {{ _cvv_id }}
+          Current Environments: {{ _cvv_environments | map(attribute='name') | list | join(', ') }}
+          Already promoted to {{ target_lifecycle_environment }}: {{ _already_promoted }}
+
+    - name: Get Lifecycle Environment information
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/organizations/{{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}/environments?search=name%3D%22{{ target_lifecycle_environment }}%22"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: env_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Validate Lifecycle Environment exists
+      ansible.builtin.assert:
+        that:
+          - env_response.json.results is defined
+          - env_response.json.results | length == 1
+          - env_response.json.results[0].name == target_lifecycle_environment
+        fail_msg: |-
+          Lifecycle Environment not found:
+          Name: {{ target_lifecycle_environment }}
+          Organization ID: {{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}
+          Results: {{ env_response.json.results | default([]) | length }}
+
+    - name: Extract Lifecycle Environment ID
+      ansible.builtin.set_fact:
+        _env_id: "{{ env_response.json.results[0].id }}"
+
+    - name: Display Lifecycle Environment information
+      ansible.builtin.debug:
+        msg: |-
+          Lifecycle Environment found:
+          Name: {{ target_lifecycle_environment }}
+          ID: {{ _env_id }}
+
+    - name: Display dry-run summary
+      ansible.builtin.debug:
+        msg: |-
+          🎭 Dry-run mode - No changes will be made
+
+          Content View: {{ content_view_name }} (ID: {{ _cv_id }})
+          Version: {{ content_view_version }} (ID: {{ _cvv_id }})
+          Target Environment: {{ target_lifecycle_environment }} (ID: {{ _env_id }})
+          Already promoted: {{ _already_promoted }}
+
+          {% if _already_promoted | bool %}
+          ✅ Version {{ content_view_version }} is already promoted to {{ target_lifecycle_environment }}
+          Promotion would be skipped.
+          {% else %}
+          ⚠️  Version {{ content_view_version }} is NOT yet promoted to {{ target_lifecycle_environment }}
+          Promotion would be executed.
+          {% endif %}
+      when: promote_mode == "dry-run"
+
+    - name: Skip promotion if already promoted
+      when: _already_promoted | bool and promote_mode == "promote"
+      block:
+        - name: Display skip message
+          ansible.builtin.debug:
+            msg: |-
+              ✅ Content View Version {{ content_view_version }} is already promoted to {{ target_lifecycle_environment }}
+
+              Skipping promotion to maintain idempotency.
+
+              Current Environments: {{ _cvv_environments | map(attribute='name') | list | join(', ') }}
+
+        - name: Mark as completed
+          ansible.builtin.set_fact:
+            _promotion_skipped: true
+
+    - name: Execute promotion
+      when: not (_already_promoted | bool) and promote_mode == "promote"
+      block:
+        - name: Promote Content View Version to Lifecycle Environment
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_view_versions/{{ _cvv_id }}/promote"
+            method: POST
+            user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+            password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+            force_basic_auth: true
+            validate_certs: false
+            body_format: json
+            body:
+              environment_ids:
+                - "{{ _env_id }}"
+              force: false
+            return_content: true
+            status_code: 202
+          register: promote_response
+          delegate_to: localhost
+          become: false
+          no_log: true
+
+        - name: Extract task ID from promotion response
+          ansible.builtin.set_fact:
+            _task_id: "{{ promote_response.json.id }}"
+
+        - name: Display promotion task started
+          ansible.builtin.debug:
+            msg: |-
+              🚀 Promotion task started
+
+              Task ID: {{ _task_id }}
+              Waiting for task completion (timeout: {{ task_timeout }}s)...
+
+        - name: Wait for promotion task completion
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/foreman_tasks/tasks/{{ _task_id }}"
+            method: GET
+            user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+            password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+            force_basic_auth: true
+            validate_certs: false
+            return_content: true
+            status_code: 200
+          register: task_status
+          until: task_status.json.state == "stopped"
+          retries: "{{ (task_timeout / task_poll_interval) | int }}"
+          delay: "{{ task_poll_interval }}"
+          delegate_to: localhost
+          become: false
+          no_log: true
+
+        - name: Validate promotion task result
+          ansible.builtin.assert:
+            that:
+              - task_status.json.state == "stopped"
+              - task_status.json.result == "success"
+            fail_msg: |-
+              Promotion task failed:
+              Task ID: {{ _task_id }}
+              State: {{ task_status.json.state }}
+              Result: {{ task_status.json.result }}
+              {% if task_status.json.humanized is defined %}
+              Details: {{ task_status.json.humanized.output | default('No details available') }}
+              {% endif %}
+
+        - name: Display promotion task completed
+          ansible.builtin.debug:
+            msg: |-
+              ✅ Promotion task completed successfully
+
+              Task ID: {{ _task_id }}
+              State: {{ task_status.json.state }}
+              Result: {{ task_status.json.result }}
+              Progress: {{ (task_status.json.progress * 100) | round(1) }}%
+
+        - name: Verify promotion result
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/content_views/{{ _cv_id }}/content_view_versions?version={{ content_view_version }}"
+            method: GET
+            user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+            password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+            force_basic_auth: true
+            validate_certs: false
+            return_content: true
+            status_code: 200
+          register: cvv_verify_response
+          delegate_to: localhost
+          become: false
+          no_log: true
+
+        - name: Extract verified environments
+          ansible.builtin.set_fact:
+            _verified_environments: "{{ cvv_verify_response.json.results[0].environments }}"
+
+        - name: Validate promotion was actually applied
+          ansible.builtin.assert:
+            that:
+              - target_lifecycle_environment in (_verified_environments | map(attribute='name') | list)
+            fail_msg: |-
+              Promotion verification failed:
+              Task reported success, but {{ target_lifecycle_environment }} not found in environments list.
+              Current Environments: {{ _verified_environments | map(attribute='name') | list | join(', ') }}
+
+        - name: Display final promotion result
+          ansible.builtin.debug:
+            msg: |-
+              ✅ Content View Version promoted successfully
+
+              Content View: {{ content_view_name }}
+              Version: {{ content_view_version }}
+              Promoted to: {{ target_lifecycle_environment }}
+              Current Environments: {{ _verified_environments | map(attribute='name') | list | join(', ') }}
+
+              🔔 Satellite webhook will trigger EDA-based patch workflow automatically.
+
+    - name: Display completion summary
+      ansible.builtin.debug:
+        msg: |-
+          ✅ Content View promotion job completed
+
+          Mode: {{ promote_mode }}
+          Content View: {{ content_view_name }}
+          Version: {{ content_view_version }}
+          Target Environment: {{ target_lifecycle_environment }}
+
+          {% if promote_mode == "dry-run" %}
+          Status: Dry-run completed (no changes made)
+          {% elif _promotion_skipped | default(false) %}
+          Status: Already promoted (no action needed)
+          {% else %}
+          Status: Promoted successfully
+          {% endif %}
+
+          Note: This job does NOT trigger the patch workflow directly.
+          The patch workflow will be triggered by Satellite webhook → ansible-rulebook.

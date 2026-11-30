@@ -610,6 +610,58 @@ yum updateinfo list available | grep RHSA-2023:7743
 - パッチの実適用（yum update）
 - デモ実行後のリセット処理
 
+## Content View昇格機能（AAP GUI統合）
+
+AAP GUIからSatellite Content Viewを昇格させる機能です。Satellite GUIから昇格した場合もAAP GUIから昇格した場合も、既存のWebhook → ansible-rulebook → AAP Workflowによる自動パッチ適用が実行されます。
+
+### 新規Job Template
+
+| 名前 | 説明 |
+|------|------|
+| `RHEL-Content-View-Promote` | Satellite Content ViewのLifecycle Environment昇格 |
+
+### 主な機能
+
+- **Survey対応**: Content View、Version、Lifecycle Environment、実行モードを指定
+- **安全性**:
+  - デフォルトはdry-run
+  - QA環境への昇格のみ許可（Production誤昇格防止）
+  - 既に昇格済みの場合は自動スキップ（冪等性）
+  - タスク完了確認と実際の昇格結果を再検証
+- **Webhook連携**: 昇格完了後、Satellite WebhookがEDA Patch Workflowを自動起動
+- **認証情報保護**: API呼び出しに`no_log: true`を使用
+
+### セットアップ
+
+```bash
+# AAP OAuth トークンを環境変数に設定
+export AAP_URL="https://your-aap-server.example.com"
+export AAP_TOKEN="your-oauth-token"
+
+# Dry-run（作成内容の確認）
+./setup-content-view-promote.py --dry-run
+
+# Job TemplateとSurveyを作成
+./setup-content-view-promote.py
+```
+
+### 使用方法
+
+1. AAP GUIで `RHEL-Content-View-Promote` Job Templateを開く
+2. Surveyで以下を指定:
+   - Content View名: `RHEL7-Patch-Demo`（固定）
+   - Content View Version: `4.0`（固定）
+   - 昇格先Lifecycle Environment: `RHEL7_QA`（QAのみ許可）
+   - 実行モード: `dry-run`（確認のみ）または `promote`（実際に昇格）
+3. Launchを実行
+4. 昇格成功後、Satellite WebhookがEDA Patch Workflowを自動起動
+
+**注意**: このJobはPatch Workflowを直接起動しません。Satellite Webhookを経由してansible-rulebookが起動します。
+
+### API仕様確認
+
+実環境でのAPI仕様確認用curlコマンドは [docs/satellite-content-view-api.md](docs/satellite-content-view-api.md) を参照してください。
+
 **デモ範囲外（将来拡張）**:
 - Prod環境への昇格（RHEL7_Prodは今回対象外）
 - node2へのパッチ適用（将来拡張用）

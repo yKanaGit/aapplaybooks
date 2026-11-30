@@ -1,0 +1,104 @@
+---
+# Job Template: RHEL-Content-View-Promote
+#
+# Promote Satellite Content View to Lifecycle Environment via AAP GUI
+#
+# Prerequisites:
+#   - Project: RHEL-Patch-Demo
+#   - Inventory: Workshop Inventory (or any inventory with localhost)
+#   - Credentials:
+#     - Satellite Lightspeed API
+#   - Execution Environment: Default execution environment
+
+name: RHEL-Content-View-Promote
+
+organization: Default
+
+job_type: run
+
+inventory: Workshop Inventory
+
+project: RHEL-Patch-Demo
+
+playbook: rhel-content-view-promote.yml
+
+execution_environment: Default execution environment
+
+credentials:
+  - Satellite Lightspeed API
+
+# No limit needed (runs on localhost)
+limit: ""
+
+# Default extra variables
+extra_vars:
+  # Survey variables will override these
+  content_view_name: "RHEL7-Patch-Demo"
+  content_view_version: "4.0"
+  target_lifecycle_environment: "RHEL7_QA"
+  promote_mode: "dry-run"
+
+# Job settings
+become_enabled: false  # Runs on localhost
+forks: 0
+job_slice_count: 1
+timeout: 0
+verbosity: 0
+
+# Survey settings
+survey_enabled: true
+
+survey_spec:
+  name: "Content View昇格設定"
+  description: "Satellite Content ViewのLifecycle Environment昇格"
+  spec:
+    - question_name: "Content View名"
+      question_description: "昇格対象のContent View（RHEL7-Patch-Demoのみ許可）"
+      variable: content_view_name
+      type: text
+      required: true
+      default: "RHEL7-Patch-Demo"
+
+    - question_name: "Content View Version"
+      question_description: "昇格するバージョン（4.0のみ許可）"
+      variable: content_view_version
+      type: text
+      required: true
+      default: "4.0"
+
+    - question_name: "昇格先Lifecycle Environment"
+      question_description: "昇格先の環境（RHEL7_QAのみ許可）"
+      variable: target_lifecycle_environment
+      type: multiplechoice
+      required: true
+      default: "RHEL7_QA"
+      choices:
+        - "RHEL7_QA"
+
+    - question_name: "実行モード"
+      question_description: "dry-run: 確認のみ（変更なし）, promote: 実際に昇格を実行"
+      variable: promote_mode
+      type: multiplechoice
+      required: true
+      default: "dry-run"
+      choices:
+        - "dry-run"
+        - "promote"
+
+# Allow launching with prompted variables
+ask_variables_on_launch: false
+ask_limit_on_launch: false
+ask_tags_on_launch: false
+ask_skip_tags_on_launch: false
+ask_job_type_on_launch: false
+ask_inventory_on_launch: false
+ask_credential_on_launch: false
+ask_execution_environment_on_launch: false
+ask_labels_on_launch: false
+ask_forks_on_launch: false
+ask_job_slice_count_on_launch: false
+ask_timeout_on_launch: false
+ask_instance_groups_on_launch: false
+ask_diff_mode_on_launch: false
+ask_verbosity_on_launch: false
+ask_scm_branch_on_launch: false
