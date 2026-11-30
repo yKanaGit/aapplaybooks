@@ -243,11 +243,24 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
    **環境変数の説明**:
    - `AAP_URL`, `AAP_TOKEN`: AAP接続情報（必須）
    - `SATELLITE_URL`: Lightspeed API接続先（外部FQDN）
-   - `SATELLITE_SSH_HOST`: SSH接続先（**内部IP推奨**、外部FQDNはタイムアウトする場合あり）
+   - `SATELLITE_SSH_HOST`: SSH接続先（**オプション**）
+     - 未設定時は`lightspeed.env`の踏み台経由で自動取得を試行
+     - 自動取得に失敗した場合は対話的入力
+     - 設定する場合は**内部IP推奨**（外部FQDNはタイムアウトする場合あり）
    - `SATELLITE_SSH_USER`: SSH接続ユーザー（デフォルト: ec2-user）
    - 未設定の環境変数は実行時に対話的入力
 
-   **実行時の対話入力**（環境変数未設定時）:
+   **Satellite内部IP自動取得**:
+   - `lightspeed.env`が存在し、踏み台SSH設定（BASTION_USER、BASTION_HOST、BASTION_PORT）が含まれる場合
+   - 踏み台経由でSatelliteの内部IPv4アドレスを自動取得:
+     ```bash
+     # 踏み台 -> Satellite経由で実行
+     getent ahostsv4 satellite | awk 'NR==1 {print $1}'
+     ```
+   - 自動取得成功時は対話入力をスキップ
+   - Dry-runでも自動取得を実行し、取得したIPアドレスを表示
+
+   **実行時の対話入力**（環境変数未設定 & 自動取得失敗時）:
    - Satellite URL、ユーザー名、パスワード、Organization ID、Location ID
    - Satellite SSH hostname/IP（内部IP推奨）
    - Slack Webhook URL
