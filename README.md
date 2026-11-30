@@ -252,9 +252,9 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
 
    **Satellite内部IP自動取得**:
    - `lightspeed.env`が存在し、踏み台SSH設定（BASTION_USER、BASTION_HOST、BASTION_PORT）が含まれる場合
-   - 踏み台経由でSatelliteの内部IPv4アドレスを自動取得:
+   - 踏み台サーバー上でSatelliteの内部IPv4アドレスを自動取得:
      ```bash
-     # 踏み台 -> Satellite経由で実行
+     # Mac -> 踏み台サーバーへSSH接続し、以下を実行
      getent ahostsv4 satellite | awk 'NR==1 {print $1}'
      ```
    - 自動取得成功時は対話入力をスキップ
