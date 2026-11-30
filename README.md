@@ -1077,3 +1077,186 @@ AAP UI > Templates > RHEL-Patch-EDA-Workflow > Launch
 - rulebook→Workflow自動起動の実装
 - Content View昇格操作の統合
 
+## デモ環境リセット機能（EDAパッチ適用デモ用）
+
+EDA起点のパッチ適用デモ環境を初期状態（Content View v3.0、RPM修正前バージョン）にリセットする機能です。
+
+### 概要
+
+- **対象**: パッチ適用デモ環境（RHEL7-Patch-Demo）
+- **目的**: デモを繰り返し実行するための環境リセット
+- **対象ホスト**: node1.example.com のみ
+- **実行方法**: AAP GUIからJob Template実行
+- **安全性**: dry-runデフォルト、idempotent設計
+
+### リセット内容
+
+**1. Content View Version 3.0 を QA に昇格**:
+- バージョン: 3.0（RHSA-2023:7743除外、curl 7.29.0-59.el7_9.1）
+- 昇格先: RHEL7_QA
+- 昇格方法: `force: true`（Lifecycle Environment順序を無視）
+- Dev/Prodは変更なし
+
+**2. node1のRPMをダウングレード**:
+- curl: 7.29.0-59.el7_9.2 → 7.29.0-59.el7_9.1
+- libcurl: 7.29.0-59.el7_9.2 → 7.29.0-59.el7_9.1
+- 既に旧バージョンの場合はスキップ（idempotent）
+
+**3. Satellite/Lightspeed パッケージ情報更新**:
+- subscription-manager refresh
+- katello-package-upload（RHEL 7向け）
+- insights-client
+
+**4. RHSA状態検証**:
+- Satellite REST API（`GET /api/v2/hosts/:id/errata`）でRHSA-2023:7743確認
+- 期待状態: Applicable=true、Installable=false
+
+### 重要な注意事項
+
+**⚠️ ansible-rulebook の手動操作が必須**
+
+現在のEDA Rulebookは**Content View Versionをフィルターしていません**。リセット実行時にQA昇格イベントが発生すると、パッチ適用Workflowが誤って起動されます。
+
+**リセット前**: ansible-rulebookを手動停止
+```bash
+# ansible-1サーバー上で実行
+# rulebook実行中のプロセスを停止（Ctrl+Cまたはkill）
+```
+
+**リセット後**: ansible-rulebookを手動再起動
+```bash
+# ansible-1サーバー上で実行
+# rulebookを再起動
+```
+
+**将来対応（現在未実装）**:
+- Rulebookにバージョン判定条件を追加（例: version >= 4.0 の場合のみWorkflow起動）
+- リセット昇格（v3.0）ではWorkflowをトリガーしない
+
+### セットアップ
+
+```bash
+# 必須環境変数
+export AAP_URL="https://aap.example.com"
+export AAP_TOKEN="your-oauth-token"
+
+# Dry-run
+./setup-patch-demo-reset.py --dry-run
+
+# Job TemplateとSurveyを作成
+./setup-patch-demo-reset.py
+```
+
+**作成されるリソース**:
+- Job Template: RHEL-Patch-Demo-Reset
+- Survey: 実行モード選択（dry-run / reset）
+
+**前提条件**:
+- Project: RHEL-Patch-Demo（同期済み）
+- Inventory: Workshop Inventory
+- Credentials: Workshop Credential, Satellite Lightspeed API
+- Execution Environment: Default execution environment
+- ansible-rulebook: **手動停止済み**
+
+### 使用方法
+
+**1. ansible-rulebookを手動停止**（リセット前）:
+```bash
+# ansible-1サーバーで実行
+# 実行中のrulebookプロセスを停止
+ps aux | grep ansible-rulebook
+kill <pid>  # またはCtrl+C
+```
+
+**2. AAP GUIから実行**:
+```
+AAP UI > Templates > RHEL-Patch-Demo-Reset > Launch
+Survey:
+  - 実行モード: dry-run（確認のみ）または reset（実際にリセット）
+```
+
+**3. ansible-rulebookを手動再起動**（リセット後）:
+```bash
+# ansible-1サーバーで実行
+# rulebookを再起動（コマンドは環境に応じて調整）
+ansible-rulebook -i <inventory> --rulebook <rulebook.yml> ...
+```
+
+### リセット後の状態
+
+```
+Content View: RHEL7-Patch-Demo
+└─ Version 3.0 (Pre-patch, RHSA-2023:7743除外)
+    ├─ RHEL7_Dev
+    └─ RHEL7_QA   ← node1 (curl 7.29.0-59.el7_9.1)
+
+ホスト状態:
+  node1 → RHEL7_QA/RHEL7-Patch-Demo
+    - curl-7.29.0-59.el7_9.1.x86_64
+    - libcurl-7.29.0-59.el7_9.1.x86_64
+    - RHSA-2023:7743: Applicable but NOT Installable
+  node2 → 変更なし（RHEL7_Prod/RHEL7-Patch-Demo）
+```
+
+**検証方法**:
+```bash
+# node1で確認
+rpm -q curl libcurl
+# → curl-7.29.0-59.el7_9.1.x86_64
+# → libcurl-7.29.0-59.el7_9.1.x86_64
+
+# RHSA確認
+yum updateinfo list available | grep RHSA-2023:7743
+# → 表示されない（Applicable but not Installable）
+```
+
+### トラブルシューティング
+
+**リセット中にWorkflowが起動された**:
+```
+原因: ansible-rulebookが実行中だった
+対処:
+  1. 起動されたWorkflowを手動キャンセル
+  2. ansible-rulebookを停止
+  3. リセットを再実行
+```
+
+**RPMダウングレード失敗**:
+```
+原因: リポジトリに旧バージョンが存在しない
+対処:
+  1. Satellite UIでContent View v3.0の内容を確認
+  2. QA環境にv3.0が昇格されているか確認
+  3. yum clean metadata を実行
+```
+
+**RHSA状態が期待と異なる**:
+```
+原因: パッケージ情報の反映待ち
+対処:
+  1. 15秒の待機後に自動再試行（最大3分）
+  2. 手動で insights-client を実行
+  3. Satellite UIでホストのErrataを確認
+```
+
+### 安全性機能
+
+**idempotent設計**:
+- CV v3.0が既にQAにある場合は昇格スキップ
+- RPMが既に旧バージョンの場合はダウングレードスキップ
+- 再実行しても安全
+
+**デフォルトdry-run**:
+- Surveyのデフォルトは`dry-run`
+- 実行計画のみ表示、変更なし
+
+**対象ホスト制限**:
+- Job Templateの`limit: "node1.example.com"`
+- Playbook内のinventory_hostname確認
+- node2への誤操作を防止
+
+**環境保護**:
+- Dev/Prod環境は変更なし
+- v3.0の他環境への影響確認
+- force昇格によるLifecycle順序への影響なし
+

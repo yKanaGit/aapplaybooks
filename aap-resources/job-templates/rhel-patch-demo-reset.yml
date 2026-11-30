@@ -1,0 +1,96 @@
+---
+# Job Template: RHEL-Patch-Demo-Reset
+#
+# Reset RHEL Patch Demo environment to initial state
+#
+# Prerequisites:
+#   - Project: RHEL-Patch-Demo
+#   - Inventory: Workshop Inventory
+#   - Credentials:
+#     - Workshop Credential (SSH access to node1)
+#     - Satellite Lightspeed API
+#   - Execution Environment: Default execution environment
+#   - ansible-rulebook must be manually stopped before reset
+#   - ansible-rulebook must be manually restarted after reset
+
+name: RHEL-Patch-Demo-Reset
+
+organization: Default
+
+job_type: run
+
+inventory: Workshop Inventory
+
+project: RHEL-Patch-Demo
+
+playbook: rhel-patch-demo-reset.yml
+
+execution_environment: Default execution environment
+
+credentials:
+  - Workshop Credential
+  - Satellite Lightspeed API
+
+# Target only node1
+limit: "node1.example.com"
+
+# Default extra variables
+extra_vars:
+  # Survey variables will override these
+  reset_mode: "dry-run"
+
+  # Fixed values for safety
+  content_view_name: "RHEL7-Patch-Demo"
+  reset_version: "3.0"
+  target_lifecycle_environment: "RHEL7_QA"
+  dev_environment: "RHEL7_Dev"
+  prod_environment: "RHEL7_Prod"
+
+  # Target RHSA
+  target_rhsa: "RHSA-2023:7743"
+
+  # Expected old RPM versions
+  expected_curl_old: "curl-7.29.0-59.el7_9.1.x86_64"
+  expected_libcurl_old: "libcurl-7.29.0-59.el7_9.1.x86_64"
+
+# Job settings
+become_enabled: true  # Required for yum downgrade
+forks: 0
+job_slice_count: 1
+timeout: 0
+verbosity: 0
+
+# Survey settings
+survey_enabled: true
+
+survey_spec:
+  name: "デモ環境リセット設定"
+  description: "RHEL Patch Demoを初期状態にリセット"
+  spec:
+    - question_name: "実行モード"
+      question_description: "dry-run: 確認のみ（変更なし）, reset: 実際にリセットを実行（⚠️ ansible-rulebookを事前に停止すること）"
+      variable: reset_mode
+      type: multiplechoice
+      required: true
+      default: "dry-run"
+      choices:
+        - "dry-run"
+        - "reset"
+
+# Allow launching with prompted variables
+ask_variables_on_launch: false
+ask_limit_on_launch: false
+ask_tags_on_launch: false
+ask_skip_tags_on_launch: false
+ask_job_type_on_launch: false
+ask_inventory_on_launch: false
+ask_credential_on_launch: false
+ask_execution_environment_on_launch: false
+ask_labels_on_launch: false
+ask_forks_on_launch: false
+ask_job_slice_count_on_launch: false
+ask_timeout_on_launch: false
+ask_instance_groups_on_launch: false
+ask_diff_mode_on_launch: false
+ask_verbosity_on_launch: false
+ask_scm_branch_on_launch: false
