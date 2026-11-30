@@ -98,11 +98,43 @@
           - lookup('env', 'SLACK_WEBHOOK_URL') | length > 0
         fail_msg: "Slack Incoming Webhook credential is not configured"
 
-    - name: Build AAP Workflow Job URL
+    - name: Extract Workflow Job ID from Ansible variables
       ansible.builtin.set_fact:
-        # Prioritize extra_vars, fallback to environment variables, then to 'unknown'
+        # Try multiple sources for Workflow Job ID
+        # 1. Explicit extra_vars (aap_workflow_job_id)
+        # 2. Ansible variable awx_workflow_job_id (set by AAP when running in Workflow)
+        # 3. Ansible variable tower_workflow_job_id (legacy fallback)
+        _workflow_job_id_candidate: >-
+          {{
+            aap_workflow_job_id if (aap_workflow_job_id | default('') | length > 0)
+            else (awx_workflow_job_id | default(tower_workflow_job_id | default(''), true))
+          }}
+
+    - name: Validate and set Workflow Job ID
+      ansible.builtin.set_fact:
+        _workflow_job_id: >-
+          {{
+            _workflow_job_id_candidate if (
+              _workflow_job_id_candidate | default('') | length > 0 and
+              _workflow_job_id_candidate | int > 0 and
+              _workflow_job_id_candidate | string == (_workflow_job_id_candidate | int | string)
+            ) else ''
+          }}
+
+    - name: Build AAP Base URL
+      ansible.builtin.set_fact:
         _aap_base_url: "{{ aap_base_url if (aap_base_url | length > 0) else (lookup('env', 'AWX_HOST') | default(lookup('env', 'TOWER_HOST'), true)) }}"
-        _workflow_job_id: "{{ aap_workflow_job_id if (aap_workflow_job_id | length > 0) else (lookup('env', 'AWX_WORKFLOW_JOB_ID') | default(lookup('env', 'TOWER_WORKFLOW_JOB_ID'), true)) }}"
+
+    - name: Display Workflow Job ID and URL information
+      ansible.builtin.debug:
+        msg: |-
+          Workflow Job ID detection:
+          - Candidate ID: {{ _workflow_job_id_candidate | default('not found') }}
+          - Validated ID: {{ _workflow_job_id if (_workflow_job_id | length > 0) else 'not available (Job standalone execution)' }}
+          - AAP Base URL: {{ _aap_base_url if (_aap_base_url | length > 0) else 'not available' }}
+          {% if _workflow_job_id | length > 0 and _aap_base_url | length > 0 %}
+          - Workflow URL: {{ _aap_base_url }}/#/jobs/workflow/{{ _workflow_job_id }}/output
+          {% endif %}
 
     - name: Build Slack notification payload
       ansible.builtin.set_fact:
@@ -162,10 +194,12 @@
               text:
                 type: mrkdwn
                 text: |
-                  {% if _workflow_job_id != 'unknown' and _aap_base_url | length > 0 %}
+                  {% if _workflow_job_id | length > 0 and _aap_base_url | length > 0 %}
                   <{{ _aap_base_url }}/#/jobs/workflow/{{ _workflow_job_id }}/output|📊 Workflow実行結果を表示>
-                  {% else %}
+                  {% elif _workflow_job_id | length > 0 %}
                   📊 Workflow実行結果: ID {{ _workflow_job_id }}
+                  {% else %}
+                  📊 Job単体実行（Workflow IDなし）
                   {% endif %}
 
     - name: Send Slack notification
@@ -194,7 +228,10 @@
               {% endif %}
               Target CVE: {{ target_cve }}
               Target RHSA: {{ eda_check_target_rhsa }}
-              Workflow Job ID: {{ _workflow_job_id if (_workflow_job_id | length > 0) else 'unknown' }}
+              Workflow Job ID: {{ _workflow_job_id if (_workflow_job_id | length > 0) else 'not available (Job standalone execution)' }}
+              {% if _workflow_job_id | length > 0 and _aap_base_url | length > 0 %}
+              Workflow URL: {{ _aap_base_url }}/#/jobs/workflow/{{ _workflow_job_id }}/output
+              {% endif %}
 
       rescue:
         - name: Display Slack notification failure
