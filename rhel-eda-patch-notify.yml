@@ -5,12 +5,17 @@
   connection: local
 
   vars:
-    # Target RHSA (must match Check/Apply/Verify phases)
+    # Target RHSA and CVE (must match Check/Apply/Verify phases)
     target_rhsa: "RHSA-2023:7743"
+    target_cve: "CVE-2022-43552"
 
     # Host roles
     patch_target_host: "node1.example.com"
     verify_only_host: "node2.example.com"
+
+    # AAP connection settings (can be overridden in Job Template extra_vars)
+    aap_base_url: ""  # e.g., "https://aap.example.com"
+    aap_workflow_job_id: ""  # Set by AAP at runtime if available
 
   tasks:
     - name: Verify Check phase completed successfully
@@ -51,9 +56,41 @@
           - eda_verify_node2_curl_after is defined
           - eda_verify_node2_libcurl_after is defined
           - eda_verify_node1_updated is defined
+          - eda_verify_node2_unchanged is defined
         fail_msg: |-
           Verify phase artifact not found or incomplete.
           Notify phase requires successful Verify phase execution.
+
+    - name: Validate RHSA ID consistency across phases
+      ansible.builtin.assert:
+        that:
+          - eda_check_target_rhsa == target_rhsa
+          - eda_apply_target_rhsa == target_rhsa
+          - eda_verify_target_rhsa == target_rhsa
+        fail_msg: |-
+          RHSA ID mismatch detected across workflow phases:
+          Check: {{ eda_check_target_rhsa }}
+          Apply: {{ eda_apply_target_rhsa }}
+          Verify: {{ eda_verify_target_rhsa }}
+          Expected: {{ target_rhsa }}
+
+    - name: Validate patch application mode consistency
+      ansible.builtin.assert:
+        that:
+          - eda_apply_patch_applied == eda_verify_node1_updated
+        fail_msg: |-
+          Patch application mode inconsistency detected:
+          Apply phase applied: {{ eda_apply_patch_applied }}
+          Verify phase updated: {{ eda_verify_node1_updated }}
+          These values must match.
+
+    - name: Validate verify-only host unchanged
+      ansible.builtin.assert:
+        that:
+          - eda_verify_node2_unchanged | bool
+        fail_msg: |-
+          Verify-only host ({{ verify_only_host }}) was modified.
+          This host must remain unchanged during patch workflow.
 
     - name: Verify Slack webhook is configured
       ansible.builtin.assert:
@@ -63,8 +100,9 @@
 
     - name: Build AAP Workflow Job URL
       ansible.builtin.set_fact:
-        _aap_base_url: "{{ lookup('env', 'CONTROLLER_HOST') | default(lookup('env', 'TOWER_URL'), true) }}"
-        _workflow_job_id: "{{ lookup('env', 'WORKFLOW_JOB_ID') | default('unknown', true) }}"
+        # Prioritize extra_vars, fallback to environment variables, then to 'unknown'
+        _aap_base_url: "{{ aap_base_url if (aap_base_url | length > 0) else (lookup('env', 'AWX_HOST') | default(lookup('env', 'TOWER_HOST'), true)) }}"
+        _workflow_job_id: "{{ aap_workflow_job_id if (aap_workflow_job_id | length > 0) else (lookup('env', 'AWX_WORKFLOW_JOB_ID') | default(lookup('env', 'TOWER_WORKFLOW_JOB_ID'), true)) }}"
 
     - name: Build Slack notification payload
       ansible.builtin.set_fact:
@@ -87,6 +125,8 @@
                   {% endif %}
             - type: section
               fields:
+                - type: mrkdwn
+                  text: "*CVE ID*\n{{ target_cve }}"
                 - type: mrkdwn
                   text: "*RHSA ID*\n{{ eda_check_target_rhsa }}"
                 - type: mrkdwn
@@ -129,26 +169,51 @@
                   {% endif %}
 
     - name: Send Slack notification
-      ansible.builtin.uri:
-        url: "{{ lookup('env', 'SLACK_WEBHOOK_URL') }}"
-        method: POST
-        body_format: json
-        body: "{{ _slack_payload }}"
-        status_code: 200
-        timeout: 30
-      register: _slack_response
-      failed_when: _slack_response.status != 200
+      block:
+        - name: Post notification to Slack webhook
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SLACK_WEBHOOK_URL') }}"
+            method: POST
+            body_format: json
+            body: "{{ _slack_payload }}"
+            status_code: 200
+            timeout: 30
+          register: _slack_response
+          no_log: true
 
-    - name: Display notification result
-      ansible.builtin.debug:
-        msg: |-
-          ✅ Slack notification sent successfully
+        - name: Display notification result
+          ansible.builtin.debug:
+            msg: |-
+              ✅ Slack notification sent successfully
 
-          Status: {{ _slack_response.status }}
-          {% if eda_apply_patch_applied | bool %}
-          Mode: Patch applied
-          {% else %}
-          Mode: Dry-run
-          {% endif %}
-          Target RHSA: {{ eda_check_target_rhsa }}
-          Workflow Job ID: {{ _workflow_job_id }}
+              Status: {{ _slack_response.status }}
+              {% if eda_apply_patch_applied | bool %}
+              Mode: Patch applied
+              {% else %}
+              Mode: Dry-run
+              {% endif %}
+              Target CVE: {{ target_cve }}
+              Target RHSA: {{ eda_check_target_rhsa }}
+              Workflow Job ID: {{ _workflow_job_id if (_workflow_job_id | length > 0) else 'unknown' }}
+
+      rescue:
+        - name: Display Slack notification failure
+          ansible.builtin.debug:
+            msg: |-
+              ❌ Slack notification failed
+
+              Error: Unable to send notification to Slack webhook
+              Status: {{ _slack_response.status | default('connection failed') }}
+              {% if eda_apply_patch_applied | bool %}
+              Mode: Patch applied
+              {% else %}
+              Mode: Dry-run
+              {% endif %}
+              Target CVE: {{ target_cve }}
+              Target RHSA: {{ eda_check_target_rhsa }}
+
+              Note: Webhook URL is not displayed to prevent credential leakage.
+
+        - name: Fail the job
+          ansible.builtin.fail:
+            msg: "Slack notification failed. Check Slack webhook configuration."

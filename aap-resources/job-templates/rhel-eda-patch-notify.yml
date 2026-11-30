@@ -34,12 +34,17 @@ limit: ""
 
 # Default extra variables
 extra_vars:
-  # Target advisory
+  # Target advisory and CVE
   target_rhsa: "RHSA-2023:7743"
+  target_cve: "CVE-2022-43552"
 
   # Host roles
   patch_target_host: "node1.example.com"
   verify_only_host: "node2.example.com"
+
+  # AAP connection settings (optional, can be set during setup)
+  # aap_base_url: "https://aap.example.com"
+  # aap_workflow_job_id: ""  # Set by AAP at runtime if available
 
 # Job settings
 become_enabled: false  # Runs on localhost

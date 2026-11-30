@@ -60,8 +60,9 @@ ask_tags_on_launch: false
 # Default extra variables for the entire workflow
 # Individual job templates will inherit and can override these
 extra_vars:
-  # Target advisory
+  # Target advisory and CVE
   target_rhsa: "RHSA-2023:7743"
+  target_cve: "CVE-2022-43552"
 
   # Target environment
   target_content_view: "RHEL7-Patch-Demo"
