@@ -102,6 +102,25 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
 
 ### 復元手順
 
+**0. RHDP初回SSH接続の準備**（必要に応じて）
+
+   RHDPでは`.ssh/authorized_keys`が400（読み取り専用）の場合があります。
+   
+   ```bash
+   # SSH公開鍵をリモートホストに追加
+   ./bootstrap-ssh.sh ec2-user@bastion.example.com
+   
+   # カスタム公開鍵を使用
+   ./bootstrap-ssh.sh -i ~/.ssh/id_ed25519.pub ec2-user@bastion.example.com
+   ```
+
+   このスクリプトは：
+   - パスワード認証でSSH接続（1回のみ）
+   - `authorized_keys`の権限を一時的に変更
+   - 公開鍵を追加（重複防止）
+   - 元の権限に復元
+   - パスワード不要の接続を検証
+
 1. **Lightspeed on Satelliteのセットアップ**（オプション）
 
    ```bash

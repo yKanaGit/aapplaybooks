@@ -4,14 +4,16 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Main script directory (use ROOT_DIR to avoid conflicts with subscripts' ROOT_DIR)
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export ROOT_DIR
 
 # shellcheck source=scripts/lightspeed/common.sh
-source "${SCRIPT_DIR}/scripts/lightspeed/common.sh"
+source "${ROOT_DIR}/scripts/lightspeed/common.sh"
 
 # Default configuration
-CONFIG_FILE="${SCRIPT_DIR}/lightspeed.env"
-CONFIG_EXAMPLE="${SCRIPT_DIR}/config/lightspeed.env.example"
+CONFIG_FILE="${ROOT_DIR}/lightspeed.env"
+CONFIG_EXAMPLE="${ROOT_DIR}/config/lightspeed.env.example"
 
 # Default values
 BASTION_USER="${BASTION_USER:-}"
@@ -28,7 +30,7 @@ EXECUTION_MODE="full"  # full, satellite-only, client-only, verify
 DRY_RUN=false
 
 # Log file
-LOG_FILE="${SCRIPT_DIR}/lightspeed-$(date +%Y%m%d_%H%M%S).log"
+LOG_FILE="${ROOT_DIR}/lightspeed-$(date +%Y%m%d_%H%M%S).log"
 
 # Show usage
 show_usage() {
@@ -150,14 +152,28 @@ load_or_prompt_config() {
         BASTION_PORT=$(prompt_input "Enter bastion SSH port" "22" "false")
     fi
 
-    # Prompt for optional configuration with defaults
-    SATELLITE_USER=$(prompt_input "Enter Satellite SSH username" "${SATELLITE_USER}" "false")
-    SATELLITE_HOST=$(prompt_input "Enter Satellite internal hostname" "${SATELLITE_HOST}" "false")
+    # Prompt for optional configuration with defaults (skip if already set)
+    # Note: prompt_input returns default value in dry-run mode without prompting
+    if [[ -z "${SATELLITE_USER}" ]]; then
+        SATELLITE_USER=$(prompt_input "Enter Satellite SSH username" "ec2-user" "false")
+    fi
+
+    if [[ -z "${SATELLITE_HOST}" ]]; then
+        SATELLITE_HOST=$(prompt_input "Enter Satellite internal hostname" "satellite" "false")
+    fi
 
     if [[ "${EXECUTION_MODE}" != "satellite-only" && "${EXECUTION_MODE}" != "verify" ]]; then
-        NODE1_USER=$(prompt_input "Enter node1 SSH username" "${NODE1_USER}" "false")
-        NODE1_HOST=$(prompt_input "Enter node1 internal hostname" "${NODE1_HOST}" "false")
-        NODE1_HOSTNAME=$(prompt_input "Enter node1 FQDN" "${NODE1_HOSTNAME}" "false")
+        if [[ -z "${NODE1_USER}" ]]; then
+            NODE1_USER=$(prompt_input "Enter node1 SSH username" "ec2-user" "false")
+        fi
+
+        if [[ -z "${NODE1_HOST}" ]]; then
+            NODE1_HOST=$(prompt_input "Enter node1 internal hostname" "node1" "false")
+        fi
+
+        if [[ -z "${NODE1_HOSTNAME}" ]]; then
+            NODE1_HOSTNAME=$(prompt_input "Enter node1 FQDN" "node1.example.com" "false")
+        fi
     fi
 
     # Validate required configuration
@@ -233,7 +249,7 @@ run_satellite_setup_phase() {
     log_info "========================================"
 
     # shellcheck source=scripts/lightspeed/precheck.sh
-    source "${SCRIPT_DIR}/scripts/lightspeed/precheck.sh"
+    source "${ROOT_DIR}/scripts/lightspeed/precheck.sh"
 
     if ! run_precheck "${BASTION_USER}" "${BASTION_HOST}" "${BASTION_PORT}" \
                       "${SATELLITE_USER}" "${SATELLITE_HOST}"; then
@@ -246,7 +262,7 @@ run_satellite_setup_phase() {
     log_info "========================================"
 
     # shellcheck source=scripts/lightspeed/setup-satellite.sh
-    source "${SCRIPT_DIR}/scripts/lightspeed/setup-satellite.sh"
+    source "${ROOT_DIR}/scripts/lightspeed/setup-satellite.sh"
 
     if ! run_satellite_setup "${BASTION_USER}" "${BASTION_HOST}" "${BASTION_PORT}" \
                              "${SATELLITE_USER}" "${SATELLITE_HOST}"; then
@@ -259,7 +275,7 @@ run_satellite_setup_phase() {
     log_info "========================================"
 
     # shellcheck source=scripts/lightspeed/sync-vulnerability.sh
-    source "${SCRIPT_DIR}/scripts/lightspeed/sync-vulnerability.sh"
+    source "${ROOT_DIR}/scripts/lightspeed/sync-vulnerability.sh"
 
     if ! run_vulnerability_sync "${BASTION_USER}" "${BASTION_HOST}" "${BASTION_PORT}" \
                                 "${SATELLITE_USER}" "${SATELLITE_HOST}"; then
@@ -275,7 +291,7 @@ run_client_setup_phase() {
     log_info "========================================"
 
     # shellcheck source=scripts/lightspeed/setup-insights-client.sh
-    source "${SCRIPT_DIR}/scripts/lightspeed/setup-insights-client.sh"
+    source "${ROOT_DIR}/scripts/lightspeed/setup-insights-client.sh"
 
     if ! run_insights_client_setup "${BASTION_USER}" "${BASTION_HOST}" "${BASTION_PORT}" \
                                    "${SATELLITE_USER}" "${SATELLITE_HOST}" \
@@ -293,9 +309,9 @@ run_verification_phase() {
     log_info "========================================"
 
     # shellcheck source=scripts/lightspeed/verify.sh
-    source "${SCRIPT_DIR}/scripts/lightspeed/verify.sh"
+    source "${ROOT_DIR}/scripts/lightspeed/verify.sh"
 
-    local report_file="${SCRIPT_DIR}/lightspeed-report.json"
+    local report_file="${ROOT_DIR}/lightspeed-report.json"
 
     if [[ "${EXECUTION_MODE}" == "satellite-only" ]]; then
         generate_verification_report "${BASTION_USER}" "${BASTION_HOST}" "${BASTION_PORT}" \
@@ -360,8 +376,8 @@ main() {
     else
         log_success "Lightspeed on-premises setup completed successfully"
         log_info "Log file: ${LOG_FILE}"
-        if [[ -f "${SCRIPT_DIR}/lightspeed-report.json" ]]; then
-            log_info "Report file: ${SCRIPT_DIR}/lightspeed-report.json"
+        if [[ -f "${ROOT_DIR}/lightspeed-report.json" ]]; then
+            log_info "Report file: ${ROOT_DIR}/lightspeed-report.json"
         fi
     fi
 

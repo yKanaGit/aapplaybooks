@@ -1,6 +1,12 @@
 #!/bin/bash
 # Common functions for Lightspeed on-premises setup automation
 
+# Source guard: prevent multiple sourcing
+if [[ -n "${_LIGHTSPEED_COMMON_SH_LOADED:-}" ]]; then
+    return 0
+fi
+readonly _LIGHTSPEED_COMMON_SH_LOADED=1
+
 set -euo pipefail
 
 # Color codes for output
@@ -11,14 +17,14 @@ readonly COLOR_YELLOW='\033[1;33m'
 readonly COLOR_BLUE='\033[0;34m'
 readonly COLOR_CYAN='\033[0;36m'
 
-# Log file
+# Log file (preserve if already set)
 LOG_FILE="${LOG_FILE:-}"
 
-# Dry-run mode flag
+# Dry-run mode flag (preserve if already set)
 DRY_RUN="${DRY_RUN:-false}"
 
-# Timestamp for this execution
-EXECUTION_START_TIME=""
+# Timestamp for this execution (preserve if already set)
+EXECUTION_START_TIME="${EXECUTION_START_TIME:-}"
 
 # Function to initialize execution timestamp
 init_execution_timestamp() {
@@ -247,11 +253,18 @@ execute_and_log() {
 }
 
 # Prompt for user input
+# In dry-run mode, returns default value without prompting
 prompt_input() {
     local prompt_message="$1"
     local default_value="${2:-}"
     local is_secret="${3:-false}"
     local result
+
+    # In dry-run mode, return default value without prompting
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        echo "${default_value}"
+        return 0
+    fi
 
     if [[ -n "${default_value}" ]]; then
         prompt_message="${prompt_message} [${default_value}]"
