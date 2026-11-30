@@ -16,6 +16,10 @@
     # Patch application flag (default: false for safety)
     apply_patch: false
 
+    # Expected fixed RPM versions for RHSA-2023:7743
+    expected_curl_version: "curl-7.29.0-59.el7_9.2.x86_64"
+    expected_libcurl_version: "libcurl-7.29.0-59.el7_9.2.x86_64"
+
   tasks:
     - name: Verify Check phase completed successfully
       ansible.builtin.assert:
@@ -148,6 +152,61 @@
               RHSA: {{ target_rhsa }}
               This may indicate the patch was already applied or Content View changed.
 
+        - name: Clean yum metadata cache
+          ansible.builtin.command:
+            argv:
+              - yum
+              - clean
+              - metadata
+          environment:
+            LC_ALL: C
+          register: yum_clean
+          changed_when: false
+
+        - name: Display yum clean result
+          ansible.builtin.debug:
+            msg: |-
+              yum clean metadata output:
+              {{ yum_clean.stdout }}
+              {{ yum_clean.stderr }}
+
+        - name: Check if target RHSA is recognized by yum
+          ansible.builtin.command:
+            argv:
+              - yum
+              - updateinfo
+              - list
+              - updates
+              - "{{ target_rhsa }}"
+          environment:
+            LC_ALL: C
+          register: yum_updateinfo
+          changed_when: false
+          failed_when: false
+
+        - name: Display yum updateinfo result
+          ansible.builtin.debug:
+            msg: |-
+              yum updateinfo list updates {{ target_rhsa }}:
+              stdout:
+              {{ yum_updateinfo.stdout }}
+              stderr:
+              {{ yum_updateinfo.stderr }}
+              rc: {{ yum_updateinfo.rc }}
+
+        - name: Validate target RHSA is recognized
+          ansible.builtin.assert:
+            that:
+              - yum_updateinfo.rc == 0
+              - target_rhsa in yum_updateinfo.stdout
+              - expected_curl_version in yum_updateinfo.stdout
+              - expected_libcurl_version in yum_updateinfo.stdout
+            fail_msg: |-
+              Target RHSA is not recognized by yum updateinfo:
+              RHSA: {{ target_rhsa }}
+              Expected packages: {{ expected_curl_version }}, {{ expected_libcurl_version }}
+              This may indicate stale yum metadata despite clean operation.
+
     - name: Apply security patch
       ansible.builtin.command:
         argv:
@@ -164,38 +223,105 @@
     - name: Display patch application result
       ansible.builtin.debug:
         msg: |-
-          {% if apply_patch | bool %}
-          ✅ Patch applied
-          RHSA: {{ target_rhsa }}
-          Host: {{ inventory_hostname }}
-          Changed: {{ patch_update.changed }}
-          {% else %}
-          ⚠️  Patch application skipped (apply_patch=false)
-          RHSA: {{ target_rhsa }}
-          Host: {{ inventory_hostname }}
+          yum update-minimal --advisory={{ target_rhsa }}:
+          stdout:
+          {{ patch_update.stdout }}
+          stderr:
+          {{ patch_update.stderr }}
+          rc: {{ patch_update.rc }}
+          changed: {{ patch_update.changed }}
+      when: apply_patch | bool and patch_update is defined
 
-          To apply patch, set apply_patch=true in Job Template extra_vars
-          {% endif %}
-      when: patch_update is defined
+    - name: Verify RPM versions after patch application
+      when: apply_patch | bool
+      block:
+        - name: Get current curl RPM version
+          ansible.builtin.command:
+            argv:
+              - rpm
+              - -q
+              - curl
+          register: curl_after
+          changed_when: false
 
-    - name: Save Apply phase result
-      ansible.builtin.set_stats:
-        per_host: false
-        aggregate: false
-        data:
-          eda_patch_apply_complete: true
-          eda_apply_target_rhsa: "{{ target_rhsa }}"
-          eda_apply_patch_applied: "{{ apply_patch | bool }}"
-          eda_apply_changed: "{{ patch_update.changed | default(false) }}"
+        - name: Get current libcurl RPM version
+          ansible.builtin.command:
+            argv:
+              - rpm
+              - -q
+              - libcurl
+          register: libcurl_after
+          changed_when: false
 
-    - name: Apply phase completed
-      ansible.builtin.debug:
-        msg: |-
-          ✅ EDA Patch Apply phase completed
+        - name: Display post-patch RPM versions
+          ansible.builtin.debug:
+            msg: |-
+              Post-patch RPM versions:
+              curl: {{ curl_after.stdout }}
+              libcurl: {{ libcurl_after.stdout }}
 
-          Target: {{ inventory_hostname }}
-          RHSA: {{ target_rhsa }}
-          Patch applied: {{ apply_patch | bool }}
-          {% if apply_patch | bool %}
-          Changed: {{ patch_update.changed }}
-          {% endif %}
+        - name: Validate RPMs were updated to fixed versions
+          ansible.builtin.assert:
+            that:
+              - curl_after.stdout == expected_curl_version
+              - libcurl_after.stdout == expected_libcurl_version
+            fail_msg: |-
+              RPM versions do not match expected fixed versions:
+              curl: {{ curl_after.stdout }} (expected: {{ expected_curl_version }})
+              libcurl: {{ libcurl_after.stdout }} (expected: {{ expected_libcurl_version }})
+              Patch application may have failed or packages were not updated.
+
+        - name: Save Apply phase result (actual patch applied)
+          ansible.builtin.set_stats:
+            per_host: false
+            aggregate: false
+            data:
+              eda_patch_apply_complete: true
+              eda_apply_target_rhsa: "{{ target_rhsa }}"
+              eda_apply_patch_applied: true
+              eda_apply_changed: "{{ patch_update.changed | default(false) }}"
+              eda_apply_curl_after: "{{ curl_after.stdout }}"
+              eda_apply_libcurl_after: "{{ libcurl_after.stdout }}"
+
+        - name: Apply phase completed (actual patch applied)
+          ansible.builtin.debug:
+            msg: |-
+              ✅ EDA Patch Apply phase completed
+
+              Target: {{ inventory_hostname }}
+              RHSA: {{ target_rhsa }}
+              Patch applied: true
+              Changed: {{ patch_update.changed }}
+              curl: {{ eda_check_node1_curl_before }} → {{ curl_after.stdout }}
+              libcurl: {{ eda_check_node1_libcurl_before }} → {{ libcurl_after.stdout }}
+
+    - name: Dry-run mode completion
+      when: not (apply_patch | bool)
+      block:
+        - name: Display dry-run mode message
+          ansible.builtin.debug:
+            msg: |-
+              ⚠️  Patch application skipped (apply_patch=false)
+              RHSA: {{ target_rhsa }}
+              Host: {{ inventory_hostname }}
+
+              To apply patch, set apply_patch=true in Job Template extra_vars
+
+        - name: Save Apply phase result (dry-run)
+          ansible.builtin.set_stats:
+            per_host: false
+            aggregate: false
+            data:
+              eda_patch_apply_complete: true
+              eda_apply_target_rhsa: "{{ target_rhsa }}"
+              eda_apply_patch_applied: false
+              eda_apply_changed: false
+
+        - name: Apply phase completed (dry-run)
+          ansible.builtin.debug:
+            msg: |-
+              ✅ EDA Patch Apply phase completed (dry-run mode)
+
+              Target: {{ inventory_hostname }}
+              RHSA: {{ target_rhsa }}
+              Patch applied: false

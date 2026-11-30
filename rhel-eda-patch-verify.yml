@@ -2,6 +2,7 @@
 - name: EDA-triggered Patch Verify (Verify patch application and unchanged verify-only host)
   hosts: all
   gather_facts: false
+  any_errors_fatal: true
 
   vars:
     # Target advisory and environment (must match Check/Apply phases)
