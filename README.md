@@ -217,9 +217,21 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
 
    ```bash
    # Mac上で実行
-   # 環境変数設定
+   # 必須環境変数
    export AAP_URL="https://aap.example.com"
    export AAP_TOKEN="your-oauth-token"
+   
+   # Satellite接続設定（オプション）
+   export SATELLITE_URL="https://satellite.example.com"      # Lightspeed API接続先
+   export SATELLITE_SSH_HOST="192.168.0.225"                 # SSH接続先（内部IP推奨）
+   export SATELLITE_SSH_USER="ec2-user"                      # SSH接続ユーザー（デフォルト: ec2-user）
+   export SATELLITE_USERNAME="admin"
+   export SATELLITE_PASSWORD="your-password"
+   export SATELLITE_ORGANIZATION_ID="1"
+   export SATELLITE_LOCATION_ID="2"
+   
+   # Slack Webhook URL（オプション）
+   export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/..."
    
    # Dry-run
    python3 setup-vulnerability-report.py --dry-run
@@ -228,17 +240,28 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
    python3 setup-vulnerability-report.py
    ```
 
-   **実行時の対話入力**:
+   **環境変数の説明**:
+   - `AAP_URL`, `AAP_TOKEN`: AAP接続情報（必須）
+   - `SATELLITE_URL`: Lightspeed API接続先（外部FQDN）
+   - `SATELLITE_SSH_HOST`: SSH接続先（**内部IP推奨**、外部FQDNはタイムアウトする場合あり）
+   - `SATELLITE_SSH_USER`: SSH接続ユーザー（デフォルト: ec2-user）
+   - 未設定の環境変数は実行時に対話的入力
+
+   **実行時の対話入力**（環境変数未設定時）:
    - Satellite URL、ユーザー名、パスワード、Organization ID、Location ID
+   - Satellite SSH hostname/IP（内部IP推奨）
    - Slack Webhook URL
 
    **検証済み結果** (2026-11-30):
-   - 5つのAAPリソース作成成功
+   - 8つのAAPリソース作成成功
      - Satellite Lightspeed API Credential Type
      - Slack Incoming Webhook Credential Type
      - Satellite Lightspeed API Credential
      - Slack Incoming Webhook Credential
+     - Satellite-Demo-Inventory
+     - localhost / satellite hosts
      - RHEL-Vulnerability-Report Job Template
+     - RHEL-Vulnerability-Diff Job Template（Survey付き）
 
 6. **Slack通知動作確認**（AAP UIから実行）
 
