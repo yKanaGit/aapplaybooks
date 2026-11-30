@@ -121,19 +121,41 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
    - 元の権限に復元
    - パスワード不要の接続を検証
 
-1. **Lightspeed on Satelliteのセットアップ**（オプション）
+1. **Lightspeed on Satelliteのセットアップ（シンプル版・推奨）**
 
    ```bash
    # lightspeed.envを作成（config/lightspeed.env.exampleを参照）
    cp config/lightspeed.env.example lightspeed.env
-   # 編集: BASTION_HOST, SATELLITE_HOST, 認証情報など
+   # 編集: BASTION_HOST, SATELLITE_HOST等を設定
    
-   # Dry-run
+   # 事前チェック（SSH接続、sudo、バージョン確認）
+   ./setup-lightspeed-simple.sh lightspeed.env precheck
+   
+   # 本実行（DNS設定、Registry認証、IoP インストール、Insights登録）
+   ./setup-lightspeed-simple.sh lightspeed.env setup
+   ```
+
+   シンプル版の特徴：
+   - 動作確認済みの手動手順をベースにした実装（336行）
+   - 設定ファイル必須（対話入力は最小限）
+   - エラー時は停止（複雑なリトライなし）
+   - JSONレポートなし、ログは標準エラー出力
+   - 再実行時の重複防止（DNS、Registry、IoP）
+
+   **既存版（詳細な事前チェック・検証が必要な場合）:**
+
+   ```bash
+   # 詳細なdry-run（全工程の実行計画表示）
    ./setup-lightspeed.sh --dry-run --config lightspeed.env
    
-   # 実行
+   # 本実行（JSON形式レポート生成）
    ./setup-lightspeed.sh --config lightspeed.env
    ```
+
+   既存版の特徴：
+   - 詳細な事前チェック（11項目）とJSON形式レポート
+   - 複数の実行モード（full/satellite-only/client-only/verify）
+   - 豊富なエラーハンドリングとリトライ機構
 
 2. **AAP脆弱性通知リソースのセットアップ**
 
