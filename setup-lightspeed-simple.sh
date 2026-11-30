@@ -159,7 +159,7 @@ echo "Checking DNS resolution..." >&2
 dns_result=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
     FQDN=\$(hostname -f)
     PRIMARY_IP=\$(hostname -I | awk '{print \$1}')
-    RESOLVED_IP=\$(getent hosts \${FQDN} | awk '{print \$1}' | head -1)
+    RESOLVED_IP=\$(getent ahostsv4 \${FQDN} | awk '{print \$1}' | head -1)
 
     if [[ \"\${PRIMARY_IP}\" == \"\${RESOLVED_IP}\" ]]; then
         echo 'DNS_OK'
@@ -188,8 +188,14 @@ else
             echo \"Entry already exists\"
         fi
 
-        # Verify
-        getent hosts \${FQDN} | head -1
+        # Verify with IPv4
+        VERIFIED_IP=\$(getent ahostsv4 \${FQDN} | awk '{print \$1}' | head -1)
+        if [[ \"\${IP}\" == \"\${VERIFIED_IP}\" ]]; then
+            echo \"Verified: \${IP} \${FQDN}\"
+        else
+            echo \"Warning: Expected \${IP}, got \${VERIFIED_IP}\"
+            exit 1
+        fi
     "
 
     echo "✓ DNS configuration updated" >&2
@@ -250,7 +256,7 @@ echo "=== Phase 3: Install Lightspeed on-premises ===" >&2
 echo "Checking IoP installation status..." >&2
 
 iop_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-    container_count=\$(podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | grep -c iop || echo 0)
+    container_count=\$(podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | { grep iop || true; } | wc -l)
     if [[ \${container_count} -ge 7 ]]; then
         echo 'INSTALLED'
     else
@@ -295,14 +301,22 @@ echo "Waiting for CVE map download (max 2 minutes)..." >&2
 max_wait=120
 elapsed=0
 while (( elapsed < max_wait )); do
-    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-cvemap-download.service" || echo "inactive")
-    if [[ "${service_status}" == "inactive" ]]; then
-        echo "✓ CVE map download completed" >&2
+    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-cvemap-download.service 2>/dev/null || true")
+    if [[ "${service_status}" == "inactive" ]] || [[ "${service_status}" == "failed" ]]; then
+        if [[ "${service_status}" == "failed" ]]; then
+            echo "⚠ CVE map download service failed, continuing..." >&2
+        else
+            echo "✓ CVE map download completed" >&2
+        fi
         break
     fi
     sleep 5
     elapsed=$((elapsed + 5))
 done
+
+if (( elapsed >= max_wait )); then
+    echo "⚠ CVE map download still running after ${max_wait}s, continuing..." >&2
+fi
 
 # Start VMaaS sync service
 echo "Starting VMaaS vulnerability sync..." >&2
@@ -314,24 +328,33 @@ ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
 echo "Waiting for VMaaS sync (max 5 minutes)..." >&2
 max_wait=300
 elapsed=0
+sync_completed=false
+
 while (( elapsed < max_wait )); do
-    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-service-vuln-vmaas-sync.service" || echo "inactive")
-    if [[ "${service_status}" == "inactive" ]]; then
+    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-service-vuln-vmaas-sync.service 2>/dev/null || true")
+
+    if [[ "${service_status}" == "inactive" ]] || [[ "${service_status}" == "failed" ]]; then
         # Check exit status
-        exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value" || echo "unknown")
+        exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown'")
+
         if [[ "${exit_code}" == "0" ]]; then
             echo "✓ VMaaS sync completed successfully" >&2
+            sync_completed=true
+        elif [[ "${service_status}" == "failed" ]]; then
+            echo "✗ VMaaS sync failed (exit: ${exit_code})" >&2
         else
-            echo "✓ VMaaS sync service finished (exit: ${exit_code})" >&2
+            echo "✓ VMaaS sync finished (exit: ${exit_code})" >&2
+            sync_completed=true
         fi
         break
     fi
+
     sleep 10
     elapsed=$((elapsed + 10))
 done
 
-if (( elapsed >= max_wait )); then
-    echo "⚠ VMaaS sync still running after ${max_wait}s, continuing..." >&2
+if ! ${sync_completed} && (( elapsed >= max_wait )); then
+    echo "⚠ VMaaS sync timeout after ${max_wait}s, continuing..." >&2
 fi
 
 echo "" >&2
@@ -358,14 +381,13 @@ echo "✓ Host parameter configured" >&2
 
 # Check if insights-client is installed
 echo "Checking insights-client on node1..." >&2
-installed=$(ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "rpm -q insights-client 2>/dev/null || echo 'not-installed'")
-
-if [[ "${installed}" == "not-installed" ]]; then
+if ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "rpm -q insights-client >/dev/null 2>&1"; then
+    installed=$(ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "rpm -q insights-client")
+    echo "✓ insights-client already installed: ${installed}" >&2
+else
     echo "Installing insights-client..." >&2
     ssh_exec "${NODE1_USER}" "${NODE1_HOST}" "yum install -y insights-client"
     echo "✓ insights-client installed" >&2
-else
-    echo "✓ insights-client already installed: ${installed}" >&2
 fi
 
 # Check registration status
