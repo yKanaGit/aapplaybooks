@@ -544,14 +544,6 @@
           register: sm_refresh
           changed_when: false
 
-        - name: Upload package profile (katello-package-upload)
-          ansible.builtin.command:
-            argv:
-              - katello-package-upload
-          register: katello_upload
-          changed_when: false
-          failed_when: katello_upload.rc != 0 and katello_upload.rc != 127
-
         - name: Run insights-client
           ansible.builtin.command:
             argv:
@@ -564,7 +556,6 @@
             msg: |-
               Satellite and Lightspeed host information updated:
               - subscription-manager refresh: Done
-              - katello-package-upload: {{ 'Done' if katello_upload.rc == 0 else 'Skipped (command not found)' if katello_upload.rc == 127 else 'Failed' }}
               - insights-client: Done
 
     - name: Wait for Satellite to process package information

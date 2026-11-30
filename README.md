@@ -1104,7 +1104,6 @@ EDA起点のパッチ適用デモ環境を初期状態（Content View v3.0、RPM
 
 **3. Satellite/Lightspeed パッケージ情報更新**:
 - subscription-manager refresh
-- katello-package-upload（RHEL 7向け）
 - insights-client
 
 **4. RHSA状態検証**:
