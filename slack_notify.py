@@ -465,6 +465,33 @@ def build_payload_multi(report):
             filter_info += f"Lifecycle Environment: {limited_text(le_filter, 80)}"
         blocks.append(section(filter_info))
 
+    # Differential detection information
+    diff_detection = report.get("diff_detection")
+    if diff_detection:
+        diff_info = "CVE 差分検知\n"
+        baseline_count = count(diff_detection.get("baseline_cve_count"))
+        current_count = count(diff_detection.get("current_cve_count"))
+        new_count = count(diff_detection.get("new_cve_count"))
+        notification_count = count(diff_detection.get("notification_cve_count"))
+
+        if baseline_count is not None:
+            diff_info += f"ベースライン CVE 件数　{baseline_count}\n"
+        if current_count is not None:
+            diff_info += f"現在の CVE 件数　{current_count}\n"
+        if new_count is not None:
+            diff_info += f"新規検出 CVE 件数　{new_count}\n"
+        if notification_count is not None:
+            diff_info += f"通知対象 CVE 件数　{notification_count}"
+
+        # Simulation mode indicator
+        simulation = diff_detection.get("simulation")
+        excluded_cves = diff_detection.get("excluded_cves", [])
+        if simulation is True and excluded_cves:
+            excluded_count = len(excluded_cves) if isinstance(excluded_cves, list) else 0
+            diff_info += f"\n\n🎭 デモ模擬モード　{excluded_count} 件の CVE をベースラインから除外"
+
+        blocks.append(section(diff_info))
+
     # Incompleteness warning
     if report.get("complete") is False:
         blocks.append(section("⚠️ データ取得が不完全です。表示内容は取得済みの情報に限られます。"))
