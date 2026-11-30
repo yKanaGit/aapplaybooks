@@ -238,7 +238,19 @@ def setup_job_templates(controller, dry_run):
 
         if existing_template:
             # Verify and add missing credentials
-            existing_cred_ids = {c["id"] for c in existing_template.get("summary_fields", {}).get("credentials", [])}
+            existing_creds = existing_template.get("summary_fields", {}).get("credentials", [])
+
+            # Handle both integer ID array and dictionary array formats
+            if existing_creds:
+                if isinstance(existing_creds[0], int):
+                    # Integer ID format: [1, 2, 3]
+                    existing_cred_ids = set(existing_creds)
+                else:
+                    # Dictionary format: [{"id": 1, ...}, {"id": 2, ...}]
+                    existing_cred_ids = {c["id"] for c in existing_creds}
+            else:
+                existing_cred_ids = set()
+
             missing_cred_assocs = [c for c in credentials if c["id"] not in existing_cred_ids]
 
             if missing_cred_assocs:
@@ -341,7 +353,18 @@ def setup_workflow(controller, dry_run):
         for node_def in workflow_def["nodes"]:
             if "success_nodes" in node_def and node_def["identifier"] in existing_node_map:
                 parent_node = existing_node_map[node_def["identifier"]]
-                existing_success_node_ids = {sn["id"] for sn in parent_node.get("success_nodes", [])}
+                success_nodes = parent_node.get("success_nodes", [])
+
+                # Handle both integer ID array and dictionary array formats
+                if success_nodes:
+                    if isinstance(success_nodes[0], int):
+                        # Integer ID format: [1, 2, 3]
+                        existing_success_node_ids = set(success_nodes)
+                    else:
+                        # Dictionary format: [{"id": 1, ...}, {"id": 2, ...}]
+                        existing_success_node_ids = {sn["id"] for sn in success_nodes}
+                else:
+                    existing_success_node_ids = set()
 
                 for child_identifier in node_def["success_nodes"]:
                     if child_identifier in existing_node_map:
