@@ -440,7 +440,7 @@ Content Viewの昇格を契機として、EDAとAAPによるパッチ適用を�
 - **目的**: QAへのCV昇格とnode1へのパッチ適用デモ（EDA/AAP連携）
 - **対象RHSA**: RHSA-2023:7743 (CVE-2022-43552)
 - **対象RPM**: curl, libcurl
-- **構成**: 修正前CV (Dev/QA) + 修正後CV (Devのみ)
+- **構成**: 修正前CV (Dev/QA/Prod) + 修正後CV (Devのみ)
 - **デモ範囲**: QA昇格 → node1パッチ適用のみ（Prod/node2は将来拡張用）
 
 ### 使用方法
@@ -462,7 +462,7 @@ Content Viewの昇格を契機として、EDAとAAPによるパッチ適用を�
 1. **修正前バージョン（Pre-patch）**:
    - RHSA-2023:7743を除外するErratum Filterを作成
    - Publish（curl 7.29.0-59.el7_9.1 = 修正前）
-   - **Dev/QAへ昇格**（Prodは将来拡張用のため対象外）
+   - **Dev/QA/Prodへ昇格**
    - node1 → RHEL7_QA/RHEL7-Patch-Demo
    - node2 → RHEL7_Prod/RHEL7-Patch-Demo（将来のProdデモ用）
 

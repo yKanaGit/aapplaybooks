@@ -11,8 +11,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Configuration
 CONFIG_FILE="${1:-${SCRIPT_DIR}/lightspeed.env}"
+MODE="${2:-setup}"
+
+# Validate mode
+if [[ "${MODE}" != "setup" ]] && [[ "${MODE}" != "dry-run" ]]; then
+    echo "Error: Invalid mode '${MODE}'. Use 'setup' or 'dry-run'" >&2
+    exit 1
+fi
+
 DRY_RUN=false
-if [[ "${2:-}" == "dry-run" ]]; then
+if [[ "${MODE}" == "dry-run" ]]; then
     DRY_RUN=true
 fi
 
@@ -45,7 +53,7 @@ Examples:
 
 Scope:
   - Create RHEL7-Patch-Demo Content View
-  - Pre-patch (RHSA excluded) → Dev/QA only
+  - Pre-patch (RHSA excluded) → Dev/QA/Prod
   - Post-patch (RHSA included) → Dev only
   - node1 → QA, node2 → Prod (for future demo)
   - EDA/AAP integration: out of scope
@@ -107,8 +115,21 @@ echo "" >&2
 # Step 1: Precheck
 echo "=== Step 1: Precheck ===" >&2
 
+echo "Getting Organization ID..." >&2
+org_data=$(hammer_json "organization list --name '${ORGANIZATION}'")
+if [[ "${org_data}" == "[]" ]]; then
+    echo "✗ Organization '${ORGANIZATION}' not found" >&2
+    exit 1
+fi
+ORG_ID=$(echo "${org_data}" | jq -r '.[0].ID')
+if [[ -z "${ORG_ID}" ]] || [[ "${ORG_ID}" == "null" ]]; then
+    echo "✗ Failed to get Organization ID" >&2
+    exit 1
+fi
+echo "✓ Organization '${ORGANIZATION}' (ID: ${ORG_ID})" >&2
+
 echo "Checking RHEL7-Patch-Demo existence..." >&2
-existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${DEMO_CV_NAME}'" || echo "[]")
+existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${DEMO_CV_NAME}'")
 if [[ "${existing_cv}" != "[]" ]]; then
     echo "✗ Content View '${DEMO_CV_NAME}' already exists" >&2
     echo "  For new environment only. Delete manually if needed." >&2
@@ -117,17 +138,21 @@ fi
 echo "✓ ${DEMO_CV_NAME} does not exist (OK for new setup)" >&2
 
 echo "Checking source Content View: ${SOURCE_CV_NAME}..." >&2
-source_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${SOURCE_CV_NAME}'" || echo "[]")
+source_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${SOURCE_CV_NAME}'")
 if [[ "${source_cv}" == "[]" ]]; then
     echo "✗ Source Content View '${SOURCE_CV_NAME}' not found" >&2
     exit 1
 fi
 SOURCE_CV_ID=$(echo "${source_cv}" | jq -r '.[0]."Content View ID"')
+if [[ -z "${SOURCE_CV_ID}" ]] || [[ "${SOURCE_CV_ID}" == "null" ]]; then
+    echo "✗ Failed to get Content View ID for ${SOURCE_CV_NAME}" >&2
+    exit 1
+fi
 echo "✓ Found ${SOURCE_CV_NAME} (ID: ${SOURCE_CV_ID})" >&2
 
 echo "Checking hosts..." >&2
 for host_fqdn in ${NODE1_FQDN} ${NODE2_FQDN}; do
-    host_data=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${host_fqdn}'" || echo "[]")
+    host_data=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${host_fqdn}'")
     if [[ "${host_data}" == "[]" ]]; then
         echo "✗ Host '${host_fqdn}' not found" >&2
         exit 1
@@ -162,7 +187,7 @@ if ${DRY_RUN}; then
 3. Create Erratum exclusion filter for ${TARGET_RHSA}
 4. Publish pre-patch version (without ${TARGET_RHSA})
 5. Verify ${TARGET_RPMS[@]} old version in pre-patch
-6. Promote to Dev, QA
+6. Promote to Dev, QA, Prod
 7. Assign node1 → QA, node2 → Prod
 8. Refresh subscriptions
 9. Delete filter
@@ -181,6 +206,10 @@ echo "=== Step 2: Get repositories ===" >&2
 source_repos=$(hammer_json "repository list --organization '${ORGANIZATION}' --content-view '${SOURCE_CV_NAME}'")
 repo_ids=$(echo "${source_repos}" | jq -r '.[].Id' | tr '\n' ',' | sed 's/,$//')
 repo_count=$(echo "${source_repos}" | jq '. | length')
+if [[ -z "${repo_ids}" ]] || [[ "${repo_count}" == "0" ]] || [[ "${repo_count}" == "null" ]]; then
+    echo "✗ No repositories found in ${SOURCE_CV_NAME}" >&2
+    exit 1
+fi
 echo "✓ Found ${repo_count} repositories" >&2
 echo "" >&2
 
@@ -189,6 +218,10 @@ echo "=== Step 3: Create ${DEMO_CV_NAME} ===" >&2
 hammer_exec "content-view create --organization '${ORGANIZATION}' --name '${DEMO_CV_NAME}' --solve-dependencies false --repository-ids '${repo_ids}'" >/dev/null
 demo_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${DEMO_CV_NAME}'")
 DEMO_CV_ID=$(echo "${demo_cv}" | jq -r '.[0]."Content View ID"')
+if [[ -z "${DEMO_CV_ID}" ]] || [[ "${DEMO_CV_ID}" == "null" ]]; then
+    echo "✗ Failed to get Content View ID for ${DEMO_CV_NAME}" >&2
+    exit 1
+fi
 echo "✓ Created ${DEMO_CV_NAME} (ID: ${DEMO_CV_ID})" >&2
 echo "" >&2
 
@@ -197,6 +230,10 @@ echo "=== Step 4: Create Erratum exclusion filter ===" >&2
 hammer_exec "content-view filter create --organization '${ORGANIZATION}' --name '${FILTER_NAME}' --type erratum --inclusion false --content-view-id ${DEMO_CV_ID}" >/dev/null
 filter_data=$(hammer_json "content-view filter list --organization '${ORGANIZATION}' --content-view-id ${DEMO_CV_ID}")
 FILTER_ID=$(echo "${filter_data}" | jq -r ".[] | select(.Name == \"${FILTER_NAME}\") | .\"Filter ID\"")
+if [[ -z "${FILTER_ID}" ]] || [[ "${FILTER_ID}" == "null" ]]; then
+    echo "✗ Failed to get Filter ID for ${FILTER_NAME}" >&2
+    exit 1
+fi
 hammer_exec "content-view filter rule create --content-view-filter-id ${FILTER_ID} --errata-id '${TARGET_RHSA}'" >/dev/null
 echo "✓ Created filter ${FILTER_NAME} (ID: ${FILTER_ID})" >&2
 echo "" >&2
@@ -208,6 +245,10 @@ hammer_exec "content-view publish --organization '${ORGANIZATION}' --id ${DEMO_C
 cv_info=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
 PREPATCH_VERSION=$(echo "${cv_info}" | jq -r '.Versions[0].Version')
 PREPATCH_CVV_ID=$(echo "${cv_info}" | jq -r '.Versions[0].ID')
+if [[ -z "${PREPATCH_VERSION}" ]] || [[ "${PREPATCH_VERSION}" == "null" ]] || [[ -z "${PREPATCH_CVV_ID}" ]] || [[ "${PREPATCH_CVV_ID}" == "null" ]]; then
+    echo "✗ Failed to get pre-patch version information" >&2
+    exit 1
+fi
 echo "✓ Published pre-patch version ${PREPATCH_VERSION} (CVV ID: ${PREPATCH_CVV_ID})" >&2
 echo "" >&2
 
@@ -232,12 +273,20 @@ for rpm in "${TARGET_RPMS[@]}"; do
 done
 echo "" >&2
 
-# Step 7: Promote to Dev, QA
-echo "=== Step 7: Promote pre-patch to Dev, QA ===" >&2
-for env in "RHEL7_Dev" "RHEL7_QA"; do
+# Step 7: Promote to Dev, QA, Prod
+echo "=== Step 7: Promote pre-patch to Dev, QA, Prod ===" >&2
+for env in "RHEL7_Dev" "RHEL7_QA" "RHEL7_Prod"; do
     echo "Promoting to ${env}..." >&2
     env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --name '${env}'")
+    if [[ "${env_data}" == "[]" ]]; then
+        echo "✗ Lifecycle Environment '${env}' not found" >&2
+        exit 1
+    fi
     env_id=$(echo "${env_data}" | jq -r '.[0].ID')
+    if [[ -z "${env_id}" ]] || [[ "${env_id}" == "null" ]]; then
+        echo "✗ Failed to get Lifecycle Environment ID for ${env}" >&2
+        exit 1
+    fi
     hammer_exec "content-view version promote --organization '${ORGANIZATION}' --id ${PREPATCH_CVV_ID} --to-lifecycle-environment-id ${env_id}" >/dev/null
     echo "✓ Promoted to ${env}" >&2
 done
@@ -247,12 +296,20 @@ echo "" >&2
 echo "=== Step 8: Assign hosts ===" >&2
 node1_host=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${NODE1_FQDN}'")
 node1_id=$(echo "${node1_host}" | jq -r '.[0].Id')
-hammer_exec "host update --organization-id 1 --id ${node1_id} --content-view-environments 'RHEL7_QA/${DEMO_CV_NAME}'" >/dev/null
+if [[ -z "${node1_id}" ]] || [[ "${node1_id}" == "null" ]]; then
+    echo "✗ Failed to get Host ID for ${NODE1_FQDN}" >&2
+    exit 1
+fi
+hammer_exec "host update --organization-id ${ORG_ID} --id ${node1_id} --content-view-environments 'RHEL7_QA/${DEMO_CV_NAME}'" >/dev/null
 echo "✓ Assigned ${NODE1_FQDN} → RHEL7_QA/${DEMO_CV_NAME}" >&2
 
 node2_host=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${NODE2_FQDN}'")
 node2_id=$(echo "${node2_host}" | jq -r '.[0].Id')
-hammer_exec "host update --organization-id 1 --id ${node2_id} --content-view-environments 'RHEL7_Prod/${DEMO_CV_NAME}'" >/dev/null
+if [[ -z "${node2_id}" ]] || [[ "${node2_id}" == "null" ]]; then
+    echo "✗ Failed to get Host ID for ${NODE2_FQDN}" >&2
+    exit 1
+fi
+hammer_exec "host update --organization-id ${ORG_ID} --id ${node2_id} --content-view-environments 'RHEL7_Prod/${DEMO_CV_NAME}'" >/dev/null
 echo "✓ Assigned ${NODE2_FQDN} → RHEL7_Prod/${DEMO_CV_NAME}" >&2
 echo "" >&2
 
@@ -278,6 +335,10 @@ hammer_exec "content-view publish --organization '${ORGANIZATION}' --id ${DEMO_C
 cv_info=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
 POSTPATCH_VERSION=$(echo "${cv_info}" | jq -r '.Versions[0].Version')
 POSTPATCH_CVV_ID=$(echo "${cv_info}" | jq -r '.Versions[0].ID')
+if [[ -z "${POSTPATCH_VERSION}" ]] || [[ "${POSTPATCH_VERSION}" == "null" ]] || [[ -z "${POSTPATCH_CVV_ID}" ]] || [[ "${POSTPATCH_CVV_ID}" == "null" ]]; then
+    echo "✗ Failed to get post-patch version information" >&2
+    exit 1
+fi
 echo "✓ Published post-patch version ${POSTPATCH_VERSION} (CVV ID: ${POSTPATCH_CVV_ID})" >&2
 echo "" >&2
 
@@ -299,6 +360,10 @@ echo "" >&2
 echo "=== Step 13: Promote post-patch to Dev only ===" >&2
 env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --name 'RHEL7_Dev'")
 dev_id=$(echo "${env_data}" | jq -r '.[0].ID')
+if [[ -z "${dev_id}" ]] || [[ "${dev_id}" == "null" ]]; then
+    echo "✗ Failed to get Lifecycle Environment ID for RHEL7_Dev" >&2
+    exit 1
+fi
 hammer_exec "content-view version promote --organization '${ORGANIZATION}' --id ${POSTPATCH_CVV_ID} --to-lifecycle-environment-id ${dev_id}" >/dev/null
 echo "✓ Promoted to RHEL7_Dev" >&2
 echo "  (QA and Prod remain on pre-patch version)" >&2
@@ -309,6 +374,10 @@ echo "=== Step 14: Verify RHSA Applicable/Installable ===" >&2
 for host in ${NODE1_FQDN} ${NODE2_FQDN}; do
     host_data=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${host}'")
     host_id=$(echo "${host_data}" | jq -r '.[0].Id')
+    if [[ -z "${host_id}" ]] || [[ "${host_id}" == "null" ]]; then
+        echo "✗ Failed to get Host ID for ${host}" >&2
+        exit 1
+    fi
 
     # Applicable (installable=false)
     applicable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-installable false --search 'errata_id = ${TARGET_RHSA}'")
@@ -334,11 +403,8 @@ echo "" >&2
 echo "=== Step 15: Send Insights data ===" >&2
 for host in node1 node2; do
     echo "Sending from ${host}..." >&2
-    if ssh_exec "${SSH_USER}" "${host}" "insights-client" >/dev/null 2>&1; then
-        echo "✓ Sent from ${host}" >&2
-    else
-        echo "⚠ Insights client failed on ${host} (may not be registered)" >&2
-    fi
+    ssh_exec "${SSH_USER}" "${host}" "insights-client" >/dev/null
+    echo "✓ Sent from ${host}" >&2
 done
 echo "" >&2
 
@@ -346,7 +412,7 @@ echo "" >&2
 echo "=== Setup Complete ===" >&2
 echo "" >&2
 echo "Content View: ${DEMO_CV_NAME}" >&2
-echo "  Pre-patch: v${PREPATCH_VERSION} → Dev, QA" >&2
+echo "  Pre-patch: v${PREPATCH_VERSION} → Dev, QA, Prod" >&2
 echo "  Post-patch: v${POSTPATCH_VERSION} → Dev only" >&2
 echo "" >&2
 echo "Host assignments:" >&2
