@@ -12,6 +12,10 @@
     dev_environment: "RHEL7_Dev"
     prod_environment: "RHEL7_Prod"
 
+    # Expected Content View versions in environments
+    expected_dev_version: "4.0"
+    expected_prod_version: "3.0"
+
     # Target RHSA
     target_rhsa: "RHSA-2023:7743"
 
@@ -72,13 +76,18 @@
       no_log: true
       run_once: true
 
-    - name: Validate Content View exists
+    - name: Validate Content View exists and matches expected value
       ansible.builtin.assert:
         that:
           - cv_response.json.results is defined
           - cv_response.json.results | length == 1
           - cv_response.json.results[0].name == content_view_name
-        fail_msg: "Content View {{ content_view_name }} not found"
+          - content_view_name == "RHEL7-Patch-Demo"
+        fail_msg: |-
+          Content View validation failed:
+          Expected: RHEL7-Patch-Demo
+          Found: {{ cv_response.json.results | default([]) | length }} results
+          Name: {{ cv_response.json.results[0].name | default('N/A') }}
       run_once: true
 
     - name: Extract Content View ID
@@ -102,13 +111,18 @@
       no_log: true
       run_once: true
 
-    - name: Validate Content View Version 3.0 exists
+    - name: Validate Content View Version 3.0 exists and matches expected value
       ansible.builtin.assert:
         that:
           - cvv_response.json.results is defined
           - cvv_response.json.results | length == 1
           - cvv_response.json.results[0].version == reset_version
-        fail_msg: "Content View Version {{ reset_version }} not found"
+          - reset_version == "3.0"
+        fail_msg: |-
+          Content View Version validation failed:
+          Expected: 3.0
+          Found: {{ cvv_response.json.results | default([]) | length }} results
+          Version: {{ cvv_response.json.results[0].version | default('N/A') }}
       run_once: true
 
     - name: Extract Content View Version information
@@ -149,18 +163,108 @@
       no_log: true
       run_once: true
 
-    - name: Validate Lifecycle Environment QA exists
+    - name: Validate Lifecycle Environment QA exists and matches expected value
       ansible.builtin.assert:
         that:
           - env_response.json.results is defined
           - env_response.json.results | length == 1
           - env_response.json.results[0].name == target_lifecycle_environment
-        fail_msg: "Lifecycle Environment {{ target_lifecycle_environment }} not found"
+          - target_lifecycle_environment == "RHEL7_QA"
+        fail_msg: |-
+          Lifecycle Environment validation failed:
+          Expected: RHEL7_QA
+          Found: {{ env_response.json.results | default([]) | length }} results
+          Name: {{ env_response.json.results[0].name | default('N/A') }}
       run_once: true
 
     - name: Extract QA Environment ID
       ansible.builtin.set_fact:
         _env_id: "{{ env_response.json.results[0].id }}"
+      run_once: true
+
+    - name: Validate target RHSA value
+      ansible.builtin.assert:
+        that:
+          - target_rhsa == "RHSA-2023:7743"
+        fail_msg: "target_rhsa must be RHSA-2023:7743, got: {{ target_rhsa }}"
+      run_once: true
+
+    - name: Get Content View Version 4.0 information for Dev validation
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ expected_dev_version }}"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: cvv_dev_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+      run_once: true
+
+    - name: Validate Dev environment has expected version 4.0
+      ansible.builtin.assert:
+        that:
+          - cvv_dev_response.json.results is defined
+          - cvv_dev_response.json.results | length == 1
+          - cvv_dev_response.json.results[0].version == expected_dev_version
+          - dev_environment in (cvv_dev_response.json.results[0].environments | map(attribute='name') | list)
+        fail_msg: |-
+          Dev environment validation failed:
+          Expected: {{ dev_environment }} with version {{ expected_dev_version }}
+          Found version: {{ cvv_dev_response.json.results[0].version | default('N/A') }}
+          Environments: {{ cvv_dev_response.json.results[0].environments | default([]) | map(attribute='name') | list }}
+      run_once: true
+
+    - name: Validate Prod environment has expected version 3.0
+      ansible.builtin.assert:
+        that:
+          - _prod_has_v3 | bool
+        fail_msg: |-
+          Prod environment validation failed:
+          Expected: {{ prod_environment }} with version {{ expected_prod_version }}
+          Actual: Prod does not have version {{ expected_prod_version }}
+      run_once: true
+
+    - name: Get node1 host information from Satellite
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/v2/hosts?search=name%3D%22{{ inventory_hostname }}%22"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: host_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+      run_once: true
+
+    - name: Validate host exists and belongs to expected Content View and Environment
+      ansible.builtin.assert:
+        that:
+          - host_response.json.results is defined
+          - host_response.json.results | length == 1
+          - host_response.json.results[0].name == inventory_hostname
+          - host_response.json.results[0].content_facet_attributes.content_view.name == content_view_name
+          - host_response.json.results[0].content_facet_attributes.lifecycle_environment.name == target_lifecycle_environment
+        fail_msg: |-
+          Host validation failed:
+          Expected: {{ inventory_hostname }} with {{ content_view_name }} / {{ target_lifecycle_environment }}
+          Found: {{ host_response.json.results | default([]) | length }} results
+          Name: {{ host_response.json.results[0].name | default('N/A') }}
+          Content View: {{ host_response.json.results[0].content_facet_attributes.content_view.name | default('N/A') }}
+          Lifecycle Environment: {{ host_response.json.results[0].content_facet_attributes.lifecycle_environment.name | default('N/A') }}
+      run_once: true
+
+    - name: Extract host ID
+      ansible.builtin.set_fact:
+        _host_id: "{{ host_response.json.results[0].id }}"
       run_once: true
 
     - name: Get current RPM versions
@@ -181,7 +285,7 @@
 
     - name: Check if already at old versions
       ansible.builtin.set_fact:
-        _already_old_version: "{{ expected_curl_old in current_rpm_versions.stdout and expected_libcurl_old in current_rpm_versions.stdout }}"
+        _already_old_version: "{{ expected_curl_old in current_rpm_versions.stdout_lines and expected_libcurl_old in current_rpm_versions.stdout_lines }}"
 
     - name: Display dry-run summary
       ansible.builtin.debug:
@@ -366,9 +470,12 @@
         - name: Validate old versions available
           ansible.builtin.assert:
             that:
-              - "'curl-7.29.0-59.el7_9.1' in yum_available.stdout or 'curl-7.29.0-59.el7_9.1' in yum_available.stderr"
-              - "'libcurl-7.29.0-59.el7_9.1' in yum_available.stdout or 'libcurl-7.29.0-59.el7_9.1' in yum_available.stderr"
-            fail_msg: "Old RPM versions not available in repository"
+              - "'curl-7.29.0-59.el7_9.1.x86_64' in yum_available.stdout"
+              - "'libcurl-7.29.0-59.el7_9.1.x86_64' in yum_available.stdout"
+            fail_msg: |-
+              Old RPM versions not available in repository:
+              Expected: curl-7.29.0-59.el7_9.1.x86_64, libcurl-7.29.0-59.el7_9.1.x86_64
+              yum list output: {{ yum_available.stdout }}
 
         - name: Downgrade curl and libcurl
           ansible.builtin.command:
@@ -401,12 +508,12 @@
         - name: Validate RPMs are at expected old version
           ansible.builtin.assert:
             that:
-              - expected_curl_old in rpm_after_downgrade.stdout
-              - expected_libcurl_old in rpm_after_downgrade.stdout
+              - expected_curl_old in rpm_after_downgrade.stdout_lines
+              - expected_libcurl_old in rpm_after_downgrade.stdout_lines
             fail_msg: |-
               RPM versions do not match expected:
               Expected: {{ expected_curl_old }}, {{ expected_libcurl_old }}
-              Actual: {{ rpm_after_downgrade.stdout }}
+              Actual: {{ rpm_after_downgrade.stdout_lines }}
 
     - name: Skip downgrade if already at old version
       ansible.builtin.debug:
@@ -432,7 +539,7 @@
               - katello-package-upload
           register: katello_upload
           changed_when: false
-          failed_when: false
+          failed_when: katello_upload.rc != 0 and katello_upload.rc != 127
 
         - name: Run insights-client
           ansible.builtin.command:
@@ -446,34 +553,13 @@
             msg: |-
               Satellite and Lightspeed host information updated:
               - subscription-manager refresh: Done
-              - katello-package-upload: {{ 'Done' if katello_upload.rc == 0 else 'Skipped (command not available)' }}
+              - katello-package-upload: {{ 'Done' if katello_upload.rc == 0 else 'Skipped (command not found)' if katello_upload.rc == 127 else 'Failed' }}
               - insights-client: Done
 
     - name: Wait for Satellite to process package information
       ansible.builtin.pause:
         seconds: 15
         prompt: "Waiting for Satellite to process package information updates..."
-      run_once: true
-
-    - name: Get node1 host ID from Satellite
-      ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/api/v2/hosts?search=name%3D%22{{ inventory_hostname }}%22"
-        method: GET
-        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
-        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
-        force_basic_auth: true
-        validate_certs: false
-        return_content: true
-        status_code: 200
-      register: host_response
-      delegate_to: localhost
-      become: false
-      no_log: true
-      run_once: true
-
-    - name: Extract host ID
-      ansible.builtin.set_fact:
-        _host_id: "{{ host_response.json.results[0].id }}"
       run_once: true
 
     - name: Verify RHSA status (Applicable but not Installable)
@@ -495,7 +581,9 @@
       delay: "{{ satellite_info_poll_interval }}"
       until: >
         rhsa_status.json.results is defined and
-        rhsa_status.json.results | length > 0
+        rhsa_status.json.results | length > 0 and
+        rhsa_status.json.results[0].errata_id == target_rhsa and
+        rhsa_status.json.results[0].installable == false
 
     - name: Validate RHSA status
       ansible.builtin.assert:
@@ -518,6 +606,60 @@
           - libcurl
       register: final_rpm_versions
       changed_when: false
+
+    - name: Validate final RPM versions
+      ansible.builtin.assert:
+        that:
+          - expected_curl_old in final_rpm_versions.stdout_lines
+          - expected_libcurl_old in final_rpm_versions.stdout_lines
+        fail_msg: |-
+          Final RPM version validation failed:
+          Expected: {{ expected_curl_old }}, {{ expected_libcurl_old }}
+          Actual: {{ final_rpm_versions.stdout_lines }}
+
+    - name: Verify Content View environments after reset
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ expected_dev_version }}"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: cvv_dev_final
+      delegate_to: localhost
+      become: false
+      no_log: true
+      run_once: true
+
+    - name: Verify Content View v3.0 environments after reset
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ reset_version }}"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: cvv_reset_final
+      delegate_to: localhost
+      become: false
+      no_log: true
+      run_once: true
+
+    - name: Validate Dev and Prod environments unchanged after reset
+      ansible.builtin.assert:
+        that:
+          - dev_environment in (cvv_dev_final.json.results[0].environments | map(attribute='name') | list)
+          - prod_environment in (cvv_reset_final.json.results[0].environments | map(attribute='name') | list)
+        fail_msg: |-
+          Environment validation after reset failed:
+          Expected: Dev has v{{ expected_dev_version }}, Prod has v{{ expected_prod_version }}
+          Dev environments: {{ cvv_dev_final.json.results[0].environments | default([]) | map(attribute='name') | list }}
+          Prod environments (v3.0): {{ cvv_reset_final.json.results[0].environments | default([]) | map(attribute='name') | list }}
+      run_once: true
 
     - name: Display reset completion summary
       ansible.builtin.debug:

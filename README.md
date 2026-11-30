@@ -1182,6 +1182,13 @@ Survey:
 ansible-rulebook -i <inventory> --rulebook <rulebook.yml> ...
 ```
 
+**Webhook送信に関する注意事項**:
+- Satellite WebhookはContent View昇格時に自動送信されます
+- ansible-rulebook停止中に昇格した場合、Webhookイベントは受信されません
+- Satellite側でのWebhook再送機能はありません（イベント失効）
+- リセット完了後、必ずansible-rulebookを再起動してください
+- リセット時のWebhook（v3.0昇格）は、rulebook停止中のため意図的に受信しません
+
 ### リセット後の状態
 
 ```
