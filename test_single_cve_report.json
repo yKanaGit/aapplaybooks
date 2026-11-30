@@ -1,0 +1,72 @@
+{
+  "source": "satellite",
+  "generated_at": "2026-11-30T12:00:00+00:00",
+  "mode": "cve",
+  "complete": true,
+  "cve_list": {
+    "total_items": 100,
+    "system_count": 3,
+    "fetched": 1
+  },
+  "content_view_filter": "RHEL7-Patch-Demo",
+  "lifecycle_environment_filter": null,
+  "cves": [
+    {
+      "cve_id": "CVE-2022-43552",
+      "rank": null,
+      "impact": "Low",
+      "cvss3_score": "5.9",
+      "known_exploit": false,
+      "public_date": "2023-01-15T00:00:00+00:00",
+      "description": "A use-after-free flaw was found in curl. This flaw allows an attacker to pass on specially crafted requests causing misuse of a previously freed memory area, potentially leading to arbitrary code execution or a denial of service.",
+      "systems_affected": 3,
+      "cve_rhsa_ids": ["RHSA-2023:7743"],
+      "affected_host_counts": {
+        "before_advisory_filter": 3,
+        "after_advisory_filter": 3,
+        "fetched_after_advisory_filter": 3,
+        "content_view_filter": 2
+      },
+      "affected_hosts": [
+        {
+          "display_name": "node1.example.com",
+          "os": "RHEL 7.9",
+          "rhsa_ids": ["RHSA-2023:7743"],
+          "content_view": "RHEL7-Patch-Demo",
+          "lifecycle_environment": "RHEL7_QA",
+          "satellite_host_id": 8,
+          "errata_status": [
+            {
+              "rhsa_id": "RHSA-2023:7743",
+              "applicable": true,
+              "installable": false,
+              "reboot_suggested": false
+            }
+          ],
+          "first_reported": "2026-11-30T10:00:00+00:00",
+          "last_evaluation": "2026-11-30T11:00:00+00:00",
+          "last_upload": "2026-11-30T11:30:00+00:00"
+        },
+        {
+          "display_name": "node2.example.com",
+          "os": "RHEL 7.9",
+          "rhsa_ids": ["RHSA-2023:7743"],
+          "content_view": "RHEL7-Patch-Demo",
+          "lifecycle_environment": "RHEL7_Prod",
+          "satellite_host_id": 7,
+          "errata_status": [
+            {
+              "rhsa_id": "RHSA-2023:7743",
+              "applicable": true,
+              "installable": false,
+              "reboot_suggested": false
+            }
+          ],
+          "first_reported": "2026-11-30T10:00:00+00:00",
+          "last_evaluation": "2026-11-30T11:00:00+00:00",
+          "last_upload": "2026-11-30T11:30:00+00:00"
+        }
+      ]
+    }
+  ]
+}

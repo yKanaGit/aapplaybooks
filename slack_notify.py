@@ -340,7 +340,7 @@ def build_payload_single(report):
 
     # If Content View filter is applied, show filtered count
     if count(cv_filter_count) is not None:
-        fields.append(plain(f"Content View絞り込み後\n{count_text(cv_filter_count)}台"))
+        fields.append(plain(f"Content View絞り込み後\n{count_text(cv_filter_count)}"))
 
     fetched_count = counts.get("fetched_after_advisory_filter")
     if count(filtered_count) is None and count(fetched_count) is not None:
@@ -349,7 +349,8 @@ def build_payload_single(report):
 
     # CVE-level RHSA (from API)
     cve_rhsa = cve.get('cve_rhsa_ids')
-    blocks.append(section(f"CVE 全体の RHSA\n{advisory_text(cve_rhsa)}"))
+    if cve_rhsa and isinstance(cve_rhsa, list) and len(cve_rhsa) > 0:
+        blocks.append(section(f"CVE 全体の RHSA\n{advisory_text(cve_rhsa)}"))
 
     # Aggregated RHSA from affected hosts (Satellite特有)
     if source == "satellite":
@@ -357,7 +358,23 @@ def build_payload_single(report):
         if aggregated_rhsa:
             rhsa_note = "対応 RHSA（影響ホストから集約）\n"
             rhsa_note += advisory_text(aggregated_rhsa)
-            rhsa_note += "\n\n注：RHSA が存在することと、現在の Content View でパッチを適用できることは別です。適用可否については未確認です。"
+
+            # Check if patch applicability has been verified
+            # If any host has errata_status with data, applicability is verified
+            has_errata_status = False
+            affected_hosts = cve.get("affected_hosts")
+            if isinstance(affected_hosts, list):
+                for host in affected_hosts:
+                    if isinstance(host, dict):
+                        errata_status = host.get("errata_status")
+                        if isinstance(errata_status, list) and len(errata_status) > 0:
+                            has_errata_status = True
+                            break
+
+            # Only show unverified note if errata_status was not retrieved
+            if not has_errata_status:
+                rhsa_note += "\n\n注：RHSA が存在することと、現在の Content View でパッチを適用できることは別です。適用可否については未確認です。"
+
             blocks.append(section(rhsa_note))
 
     blocks.append({"type": "divider"})
@@ -501,12 +518,16 @@ def build_payload_multi(report):
         else:
             # Normal mode or public_date mode
             host_count = counts.get("before_advisory_filter")
-            cve_text += f"影響ホスト数: {count_text(host_count)}\n"
+            cv_filter_count = counts.get("content_view_filter")
+            if cv_filter_count is not None:
+                cve_text += f"影響ホスト数: {count_text(host_count)} → 絞り込み後: {count_text(cv_filter_count)}\n"
+            else:
+                cve_text += f"影響ホスト数: {count_text(host_count)}\n"
 
-        # Affected hosts (up to 5)
+        # Affected hosts (up to 5) - with Lifecycle Environment and patch applicability for Satellite
         affected_hosts = cve.get("affected_hosts")
         if isinstance(affected_hosts, list) and affected_hosts:
-            host_names = []
+            host_details = []
             for host in affected_hosts[:MAX_HOSTS]:
                 if isinstance(host, dict):
                     name = host.get("display_name")
@@ -515,15 +536,47 @@ def build_payload_multi(report):
                         if date_filter_mode == "first_detected":
                             first_reported = host.get("first_reported")
                             first_reported_jst = utc_to_jst(first_reported) if first_reported else "不明"
-                            host_names.append(f"{name} ({first_reported_jst})")
+                            host_details.append(f"{name} ({first_reported_jst})")
+                        elif source == "satellite":
+                            # For Satellite, show LE and patch applicability
+                            le = host.get("lifecycle_environment")
+                            errata_status = host.get("errata_status")
+
+                            # Build host summary
+                            host_summary = name
+                            if le:
+                                host_summary += f" ({le})"
+
+                            # Add patch applicability status (compact format)
+                            if isinstance(errata_status, list) and len(errata_status) > 0:
+                                # Check first RHSA's status as summary
+                                status = errata_status[0]
+                                applicable = status.get("applicable")
+                                installable = status.get("installable")
+
+                                if applicable is None:
+                                    status_text = "不明"
+                                elif applicable is False:
+                                    status_text = "該当Errataなし"
+                                elif installable is True:
+                                    status_text = "適用可能"
+                                elif installable is False:
+                                    status_text = "適用不可"
+                                else:
+                                    status_text = "不明"
+
+                                host_summary += f": {status_text}"
+
+                            host_details.append(host_summary)
                         else:
-                            host_names.append(name)
-            if host_names:
+                            host_details.append(name)
+
+            if host_details:
                 if date_filter_mode == "first_detected":
-                    cve_text += f"新規検知ホスト: {', '.join(host_names)}"
+                    cve_text += f"新規検知ホスト: {', '.join(host_details)}"
                 else:
-                    cve_text += f"影響ホスト: {', '.join(host_names)}"
-                omitted = len(affected_hosts) - len(host_names)
+                    cve_text += f"影響ホスト: {', '.join(host_details)}"
+                omitted = len(affected_hosts) - len(host_details)
                 if omitted > 0:
                     cve_text += f" ほか{omitted}台"
                 cve_text += "\n"
