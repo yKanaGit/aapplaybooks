@@ -327,6 +327,8 @@ def build_payload_single(report):
     blocks.append(section(f"脆弱性の概要\n{limited_text(cve.get('description'), 1400)}"))
     counts = obj(cve.get("affected_host_counts"))
     filtered_count = counts.get("after_advisory_filter")
+    cv_filter_count = counts.get("content_view_filter")
+
     fields = [
         plain(f"Red Hat 重要度\n{limited_text(cve.get('impact'))}"),
         plain(f"CVSS v3 スコア\n{limited_text(cve.get('cvss3_score'), 80)}"),
@@ -335,6 +337,11 @@ def build_payload_single(report):
         plain(f"影響ホスト数\n{count_text(counts.get('before_advisory_filter'))}"),
         plain(f"アドバイザリありの影響ホスト数\n{count_text(filtered_count)}"),
     ]
+
+    # If Content View filter is applied, show filtered count
+    if count(cv_filter_count) is not None:
+        fields.append(plain(f"Content View絞り込み後\n{count_text(cv_filter_count)}台"))
+
     fetched_count = counts.get("fetched_after_advisory_filter")
     if count(filtered_count) is None and count(fetched_count) is not None:
         fields.append(plain(f"アドバイザリありの取得済みホスト数\n{count_text(fetched_count)}"))
