@@ -1,0 +1,67 @@
+---
+# Job Template: RHEL-EDA-Patch-Notify
+#
+# EDA-triggered patch workflow - Notify phase
+# Sends Slack notification after successful patch verification
+#
+# Prerequisites:
+#   - Project: RHEL-Patch-Demo
+#   - Inventory: Workshop Inventory
+#   - Credentials:
+#     - Slack Incoming Webhook
+#   - Execution Environment: Default execution environment
+#   - Successful Check, Apply, and Verify phases (provide artifact data)
+
+name: RHEL-EDA-Patch-Notify
+
+organization: Default
+
+job_type: run
+
+inventory: Workshop Inventory
+
+project: RHEL-Patch-Demo
+
+playbook: rhel-eda-patch-notify.yml
+
+execution_environment: Default execution environment
+
+credentials:
+  - Slack Incoming Webhook
+
+# No limit needed (runs on localhost)
+limit: ""
+
+# Default extra variables
+extra_vars:
+  # Target advisory
+  target_rhsa: "RHSA-2023:7743"
+
+  # Host roles
+  patch_target_host: "node1.example.com"
+  verify_only_host: "node2.example.com"
+
+# Job settings
+become_enabled: false  # Runs on localhost
+forks: 0
+job_slice_count: 1
+timeout: 0
+verbosity: 0
+
+# Allow launching with prompted variables
+ask_variables_on_launch: false
+ask_limit_on_launch: false
+ask_tags_on_launch: false
+ask_skip_tags_on_launch: false
+ask_job_type_on_launch: false
+ask_inventory_on_launch: false
+ask_credential_on_launch: false
+ask_execution_environment_on_launch: false
+ask_labels_on_launch: false
+ask_forks_on_launch: false
+ask_job_slice_count_on_launch: false
+ask_timeout_on_launch: false
+ask_instance_groups_on_launch: false
+ask_diff_mode_on_launch: false
+ask_verbosity_on_launch: false
+ask_scm_branch_on_launch: false

@@ -15,7 +15,7 @@ Prerequisites:
       - Project: RHEL-Patch-Demo (must be synced)
       - Inventory: Workshop Inventory
       - Execution Environment: Default execution environment
-      - Credentials: Workshop Credential, Satellite Lightspeed API
+      - Credentials: Workshop Credential, Satellite Lightspeed API, Slack Incoming Webhook
 """
 
 from __future__ import annotations
@@ -182,6 +182,7 @@ def setup_job_templates(controller, dry_run):
         HERE / "aap-resources" / "job-templates" / "rhel-eda-patch-check.yml",
         HERE / "aap-resources" / "job-templates" / "rhel-eda-patch-apply.yml",
         HERE / "aap-resources" / "job-templates" / "rhel-eda-patch-verify.yml",
+        HERE / "aap-resources" / "job-templates" / "rhel-eda-patch-notify.yml",
     ]
 
     created = []
@@ -474,7 +475,7 @@ Prerequisites:
   - Project: RHEL-Patch-Demo (must be synced)
   - Inventory: Workshop Inventory
   - Execution Environment: Default execution environment
-  - Credentials: Workshop Credential, Satellite Lightspeed API
+  - Credentials: Workshop Credential, Satellite Lightspeed API, Slack Incoming Webhook
 """
     )
     parser.add_argument("--dry-run", action="store_true",

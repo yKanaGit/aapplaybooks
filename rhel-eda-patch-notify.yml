@@ -1,0 +1,154 @@
+---
+- name: EDA-triggered Patch Notify (Send Slack notification after verification)
+  hosts: localhost
+  gather_facts: false
+  connection: local
+
+  vars:
+    # Target RHSA (must match Check/Apply/Verify phases)
+    target_rhsa: "RHSA-2023:7743"
+
+    # Host roles
+    patch_target_host: "node1.example.com"
+    verify_only_host: "node2.example.com"
+
+  tasks:
+    - name: Verify Check phase completed successfully
+      ansible.builtin.assert:
+        that:
+          - eda_patch_check_complete is defined
+          - eda_patch_check_complete | bool
+          - eda_check_target_rhsa is defined
+          - eda_check_target_cv is defined
+          - eda_check_target_le is defined
+          - eda_check_node1_curl_before is defined
+          - eda_check_node1_libcurl_before is defined
+          - eda_check_node2_curl_before is defined
+          - eda_check_node2_libcurl_before is defined
+        fail_msg: |-
+          Check phase artifact not found or incomplete.
+          Notify phase requires successful Check phase execution.
+
+    - name: Verify Apply phase completed successfully
+      ansible.builtin.assert:
+        that:
+          - eda_patch_apply_complete is defined
+          - eda_patch_apply_complete | bool
+          - eda_apply_target_rhsa is defined
+          - eda_apply_patch_applied is defined
+        fail_msg: |-
+          Apply phase artifact not found or incomplete.
+          Notify phase requires successful Apply phase execution.
+
+    - name: Verify Verify phase completed successfully
+      ansible.builtin.assert:
+        that:
+          - eda_patch_verify_complete is defined
+          - eda_patch_verify_complete | bool
+          - eda_verify_target_rhsa is defined
+          - eda_verify_node1_curl_after is defined
+          - eda_verify_node1_libcurl_after is defined
+          - eda_verify_node2_curl_after is defined
+          - eda_verify_node2_libcurl_after is defined
+          - eda_verify_node1_updated is defined
+        fail_msg: |-
+          Verify phase artifact not found or incomplete.
+          Notify phase requires successful Verify phase execution.
+
+    - name: Verify Slack webhook is configured
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'SLACK_WEBHOOK_URL') | length > 0
+        fail_msg: "Slack Incoming Webhook credential is not configured"
+
+    - name: Build AAP Workflow Job URL
+      ansible.builtin.set_fact:
+        _aap_base_url: "{{ lookup('env', 'CONTROLLER_HOST') | default(lookup('env', 'TOWER_URL'), true) }}"
+        _workflow_job_id: "{{ lookup('env', 'WORKFLOW_JOB_ID') | default('unknown', true) }}"
+
+    - name: Build Slack notification payload
+      ansible.builtin.set_fact:
+        _slack_payload:
+          text: |
+            {% if eda_apply_patch_applied | bool %}
+            🔒 セキュリティパッチ適用完了
+            {% else %}
+            🎭 セキュリティパッチ適用検証完了（Dry-run）
+            {% endif %}
+          blocks:
+            - type: header
+              text:
+                type: plain_text
+                text: |
+                  {% if eda_apply_patch_applied | bool %}
+                  🔒 セキュリティパッチ適用完了
+                  {% else %}
+                  🎭 セキュリティパッチ適用検証完了（Dry-run）
+                  {% endif %}
+            - type: section
+              fields:
+                - type: mrkdwn
+                  text: "*RHSA ID*\n{{ eda_check_target_rhsa }}"
+                - type: mrkdwn
+                  text: "*Content View*\n{{ eda_check_target_cv }}"
+                - type: mrkdwn
+                  text: "*Lifecycle Environment*\n{{ eda_check_target_le }}"
+                - type: mrkdwn
+                  text: |
+                    *適用結果*
+                    {% if eda_apply_patch_applied | bool %}
+                    ✅ パッチ適用済み
+                    {% else %}
+                    ⚠️ Dry-run（未適用）
+                    {% endif %}
+            - type: divider
+            - type: section
+              text:
+                type: mrkdwn
+                text: |
+                  *{{ patch_target_host }} (パッチ適用対象)*
+                  {% if eda_apply_patch_applied | bool %}
+                  • curl: `{{ eda_check_node1_curl_before }}` → `{{ eda_verify_node1_curl_after }}`
+                  • libcurl: `{{ eda_check_node1_libcurl_before }}` → `{{ eda_verify_node1_libcurl_after }}`
+                  {% else %}
+                  • curl: `{{ eda_verify_node1_curl_after }}` (未変更)
+                  • libcurl: `{{ eda_verify_node1_libcurl_after }}` (未変更)
+                  {% endif %}
+
+                  *{{ verify_only_host }} (検証専用ホスト)*
+                  • curl: `{{ eda_verify_node2_curl_after }}` (未変更)
+                  • libcurl: `{{ eda_verify_node2_libcurl_after }}` (未変更)
+            - type: section
+              text:
+                type: mrkdwn
+                text: |
+                  {% if _workflow_job_id != 'unknown' and _aap_base_url | length > 0 %}
+                  <{{ _aap_base_url }}/#/jobs/workflow/{{ _workflow_job_id }}/output|📊 Workflow実行結果を表示>
+                  {% else %}
+                  📊 Workflow実行結果: ID {{ _workflow_job_id }}
+                  {% endif %}
+
+    - name: Send Slack notification
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SLACK_WEBHOOK_URL') }}"
+        method: POST
+        body_format: json
+        body: "{{ _slack_payload }}"
+        status_code: 200
+        timeout: 30
+      register: _slack_response
+      failed_when: _slack_response.status != 200
+
+    - name: Display notification result
+      ansible.builtin.debug:
+        msg: |-
+          ✅ Slack notification sent successfully
+
+          Status: {{ _slack_response.status }}
+          {% if eda_apply_patch_applied | bool %}
+          Mode: Patch applied
+          {% else %}
+          Mode: Dry-run
+          {% endif %}
+          Target RHSA: {{ eda_check_target_rhsa }}
+          Workflow Job ID: {{ _workflow_job_id }}

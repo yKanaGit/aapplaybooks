@@ -2,28 +2,30 @@
 # Workflow: RHEL-Patch-EDA-Workflow
 #
 # EDA-triggered automated patch workflow
-# Check → Apply → Verify
+# Check → Apply → Verify → Notify
 #
 # Prerequisites:
 #   - Job Templates:
 #     - RHEL-EDA-Patch-Check
 #     - RHEL-EDA-Patch-Apply
 #     - RHEL-EDA-Patch-Verify
+#     - RHEL-EDA-Patch-Notify
 #   - Project: RHEL-Patch-Demo (must be synced)
 #   - Inventory: Workshop Inventory
-#   - Credentials: Workshop Credential, Satellite Lightspeed API
+#   - Credentials: Workshop Credential, Satellite Lightspeed API, Slack Incoming Webhook
 #
 # Usage:
 #   - Triggered by ansible-rulebook upon Satellite Content View promotion event
 #   - Can also be manually launched from AAP UI for testing
 #   - Default behavior: dry-run (apply_patch=false)
 #   - To actually apply patch: set apply_patch=true in extra_vars
+#   - Slack notification sent after successful verification
 
 name: RHEL-Patch-EDA-Workflow
 
 organization: Default
 
-description: "EDA-triggered automated security patch workflow: Check → Apply → Verify"
+description: "EDA-triggered automated security patch workflow: Check → Apply → Verify → Notify"
 
 # Workflow structure
 # Note: In AAP API, workflow nodes reference job_templates by name
@@ -40,6 +42,11 @@ nodes:
 
   - identifier: verify
     unified_job_template: RHEL-EDA-Patch-Verify
+    success_nodes:
+      - notify
+
+  - identifier: notify
+    unified_job_template: RHEL-EDA-Patch-Notify
 
 # Workflow settings
 ask_variables_on_launch: true  # Allow overriding extra_vars for testing
