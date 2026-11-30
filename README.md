@@ -427,3 +427,108 @@ vi els-demo.env
 - 次回実環境テスト後に完全対応予定  
 ⏳ **Workflow統合**: 承認フローとパッチ適用の統合  
 ⏳ **ELS CVE検知**: RHEL 7 ELS環境での脆弱性評価（制限事項あり、[ELS検証レポート](docs/els-vulnerability-investigation.md)参照）
+
+## Satelliteパッチ適用デモ環境構築
+
+Content Viewの昇格を契機として、EDAとAAPによるパッチ適用を実演するための初期環境を構築するスクリプトです。
+
+### 概要
+
+- **対象**: Satellite 6.18.3以降、RHEL 7.9ホスト
+- **目的**: Content View昇格イベントからEDA/AAP連携によるパッチ適用デモ
+- **対象RHSA**: RHSA-2023:7743 (CVE-2022-43552)
+- **対象RPM**: curl, libcurl
+- **構成**: 修正前CV (Dev/QA/Prod) + 修正後CV (Devのみ)
+
+### 使用方法
+
+```bash
+# Mac上で実行
+# Dry-run（実行計画の確認）
+./setup-patch-demo.sh lightspeed.env dry-run
+
+# 本実行（Satellite環境構築）
+./setup-patch-demo.sh lightspeed.env
+./setup-patch-demo.sh  # lightspeed.envがデフォルト
+```
+
+### 構築内容
+
+**Content View: RHEL7-Patch-Demo**
+
+1. **修正前バージョン（Pre-patch）**:
+   - RHSA-2023:7743を除外するErratum Filterを作成
+   - Publish（curl 7.29.0-59.el7_9.1 = 修正前）
+   - Dev/QA/Prodへ昇格
+   - node1 → RHEL7_QA/RHEL7-Patch-Demo
+   - node2 → RHEL7_Prod/RHEL7-Patch-Demo
+
+2. **修正後バージョン（Post-patch）**:
+   - Erratum Filterを削除
+   - Publish（curl 7.29.0-59.el7_9.2 = 修正後）
+   - Devのみへ昇格（QA/Prodは修正前のまま）
+
+**デモシナリオ（EDA/AAP統合後）**:
+1. 修正後CVをQAへPromote → Satellite Webhook発火
+2. EDA Event Sourceが検知
+3. EDA Rulebookがnode1向けパッチ適用Job Templateを起動
+4. node1でパッチ適用・検証
+5. 成功後、修正後CVをProdへPromote
+6. node2向けパッチ適用Job Template起動
+7. node2でパッチ適用
+
+### 前提条件
+
+- Satellite 6.18.3以降
+- RHEL 7.9
+- 既存Content View: RHEL7（リポジトリのソース）
+- Lifecycle Environment: RHEL7_Dev, RHEL7_QA, RHEL7_Prod
+- ホスト: node1.example.com, node2.example.com
+- lightspeed.env設定済み（BASTION_*, SATELLITE_*, INSIGHTS_* 変数）
+
+### 構築後の状態
+
+```
+Content View: RHEL7-Patch-Demo
+├─ Version 1 (Pre-patch, RHSA-2023:7743除外)
+│   ├─ RHEL7_Dev
+│   ├─ RHEL7_QA   ← node1 (curl 7.29.0-59.el7_9.1)
+│   └─ RHEL7_Prod ← node2 (curl 7.29.0-59.el7_9.1)
+└─ Version 2 (Post-patch, RHSA-2023:7743含む)
+    └─ RHEL7_Dev
+```
+
+**検証方法**:
+```bash
+# node1, node2で確認
+rpm -q curl
+# → curl-7.29.0-59.el7_9.1.x86_64 (修正前)
+
+# 利用可能なアドバイザリー確認
+yum updateinfo list available | grep RHSA-2023:7743
+# → 表示されない（Applicable but not Installable）
+```
+
+### 今回の対象外（EDA統合は別途実装）
+
+- EDA実行環境の構築
+- EDA Rulebook・Event Sourceの実装
+- Satellite Webhookの設定
+- パッチの実適用
+- デモ実行後のリセット処理
+
+### 注意事項
+
+**未検証**: このスクリプトは個別の手動操作は実環境で検証済みですが、スクリプトによる一括構築は未検証です。
+
+**冪等性**: 既に構築済みの環境で再実行しても、不要なPublishやPromoteは行いません。
+
+**既存環境の保護**:
+- 既存のRHEL7 Content Viewは変更しません
+- node3は操作対象外です
+- 既にパッチ適用済みの場合は停止します
+
+**制約**:
+- RPMの更新・削除・ダウングレードは実施しません
+- ELSリポジトリは追加しません
+- 修正後Content ViewをQA・Prodへ昇格しません（EDAデモ用に保留）
