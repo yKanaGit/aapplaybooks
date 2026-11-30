@@ -166,7 +166,7 @@ curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
 TASK_ID="a1b2c3d4-5678-90ab-cdef-1234567890ab"
 
 curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-  "${SATELLITE_URL}/api/foreman_tasks/tasks/${TASK_ID}" \
+  "${SATELLITE_URL}/foreman_tasks/api/tasks/${TASK_ID}" \
   | python3 -m json.tool
 ```
 
@@ -220,7 +220,7 @@ curl -k -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
    - 含まれていれば昇格をスキップ
 
 2. **タスクポーリング**:
-   - タスク完了まで定期的にGET `/api/foreman_tasks/tasks/:id`を実行
+   - タスク完了まで定期的にGET `/foreman_tasks/api/tasks/:id`を実行
    - タイムアウトを設定（例: 10分）
    - ポーリング間隔: 5秒
 

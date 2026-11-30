@@ -235,7 +235,7 @@
 
         - name: Wait for promotion task completion
           ansible.builtin.uri:
-            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/foreman_tasks/tasks/{{ _task_id }}"
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/foreman_tasks/api/tasks/{{ _task_id }}"
             method: GET
             user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
             password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
