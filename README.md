@@ -885,3 +885,143 @@ diff_detection:
   2. Slack Webhook URLの確認
   3. vulnerability_send_slack: trueを確認
 ```
+
+## EDA起点の自動パッチ適用ワークフロー
+
+Event-Driven Ansible (EDA)と連携したセキュリティパッチ自動適用ワークフローを提供します。
+
+### 概要
+
+- **トリガー**: Satellite Content View昇格イベント（ansible-rulebookで検知）
+- **対象環境**: RHEL7-Patch-Demo / RHEL7_QA
+- **対象ホスト**: node1.example.com（パッチ適用）、node2.example.com（検証のみ）
+- **対象RHSA**: RHSA-2023:7743（curl/libcurl脆弱性）
+- **ワークフロー**: Check → Apply → Verify
+
+### ワークフロー構成
+
+**RHEL-Patch-EDA-Workflow**:
+
+1. **Check**（RHEL-EDA-Patch-Check）
+   - node1とnode2の両方から適用前RPMバージョン取得
+   - Satellite REST APIでnode1のContent View/Lifecycle Environment確認
+   - 対象RHSAのInstallable状態確認
+   - 検証データをset_statsで後続Jobに引き継ぎ
+
+2. **Apply**（RHEL-EDA-Patch-Apply）
+   - node1のみを対象（node2は除外）
+   - Check成功時のartifact存在確認
+   - 対象環境・RHSA・Installableを再確認
+   - `yum -y update-minimal --advisory=RHSA-2023:7743`実行
+   - デフォルト: `apply_patch: false`（dry-run）
+
+3. **Verify**（RHEL-EDA-Patch-Verify）
+   - node1のRPMバージョン更新確認（期待バージョンと照合）
+   - node2のRPMバージョン未変更確認
+   - dry-run時は実パッチ適用を前提としない判定
+
+### セットアップ
+
+```bash
+# 必須環境変数
+export AAP_URL="https://aap.example.com"
+export AAP_TOKEN="your-oauth-token"
+
+# Dry-run
+./setup-eda-patch-workflow.py --dry-run
+
+# 本実行
+./setup-eda-patch-workflow.py
+```
+
+**作成されるリソース**:
+- Job Template 3個（Check / Apply / Verify）
+- Workflow 1個（RHEL-Patch-EDA-Workflow）
+
+**前提条件**:
+- Project: RHEL-Patch-Demo（同期済み）
+- Inventory: Workshop Inventory
+- Credentials: Workshop Credential, Satellite Lightspeed API
+- Execution Environment: Default execution environment
+
+### 使用方法
+
+**AAP GUIから手動実行**:
+```
+AAP UI > Templates > RHEL-Patch-EDA-Workflow > Launch
+```
+
+**dry-run（デフォルト）**:
+- `apply_patch: false`
+- パッチ適用をスキップ、検証処理も実パッチ適用を前提としない
+
+**実パッチ適用**:
+- extra_varsで`apply_patch: true`を設定
+- Applyフェーズで実際のyum updateを実行
+- Verifyフェーズで期待バージョンへの更新を確認
+
+**EDAから自動起動**:
+- ansible-rulebookがSatellite Content View昇格イベントを検知
+- Workflow自動起動（次のステップで実装予定）
+
+### 安全性機能
+
+**多段階検証**:
+- Check成功時のartifact存在チェック
+- Apply直前の対象環境・RHSA・Installable再確認
+- Verify時の期待バージョン照合
+
+**対象ホスト制限**:
+- Job Templateの`limit`設定
+- Playbook内のinventory_hostname確認
+- node2への誤ったパッチ適用を防止
+
+**デフォルトdry-run**:
+- `apply_patch: false`をデフォルト設定
+- 明示的に`true`設定しない限り実パッチ適用なし
+
+### 使用Satellite API
+
+- `GET /api/v2/hosts?search=name%20%3D%20{hostname}`
+  - Host ID、Content View、Lifecycle Environment取得
+- `GET /api/v2/hosts/{id}/errata?include_applicable=true&search=errata_id%20%3D%20{RHSA}`
+  - Errata installable状態取得
+
+### トラブルシューティング
+
+**Check失敗: Content View不一致**:
+```
+原因: node1が期待するContent Viewに属していない
+対処: Satellite UIでnode1のContent View割り当てを確認
+```
+
+**Check失敗: RHSA not installable**:
+```
+原因: Content Viewに対象RHSAが含まれていない、または既に適用済み
+対処:
+  1. Satellite UIでContent View内のErrataを確認
+  2. node1で rpm -q curl libcurl を確認（既に更新済みか）
+  3. Content View昇格が正しく実行されたか確認
+```
+
+**Apply失敗: Check artifact not found**:
+```
+原因: Workflow実行でCheckフェーズが失敗またはスキップされた
+対処: CheckフェーズのJob出力を確認
+```
+
+**Verify失敗: node2 RPM changed**:
+```
+原因: node2に誤ってパッチが適用された（重大な問題）
+対処:
+  1. Applyフェーズのlimit設定を確認
+  2. Inventoryのホスト一覧を確認
+  3. 手動でnode2のRPMバージョンを確認
+```
+
+### 次のステップ
+
+- ansible-rulebookとの連携（Satellite Webhookイベント受信）
+- rulebook→Workflow自動起動の実装
+- Content View昇格操作の統合
+

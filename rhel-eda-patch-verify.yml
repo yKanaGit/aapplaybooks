@@ -1,0 +1,192 @@
+---
+- name: EDA-triggered Patch Verify (Verify patch application and unchanged verify-only host)
+  hosts: all
+  gather_facts: false
+
+  vars:
+    # Target advisory and environment (must match Check/Apply phases)
+    target_rhsa: "RHSA-2023:7743"
+
+    # Target host for patch application (node1 only)
+    patch_target_host: "node1.example.com"
+
+    # Verification-only host (node2, should NOT be patched)
+    verify_only_host: "node2.example.com"
+
+    # Expected fixed RPM versions for RHSA-2023:7743
+    # These are the versions included in the advisory
+    expected_curl_version_prefix: "curl-7.29.0-59.el7_9.2"
+    expected_libcurl_version_prefix: "libcurl-7.29.0-59.el7_9.2"
+
+  tasks:
+    - name: Verify Check phase completed successfully
+      ansible.builtin.assert:
+        that:
+          - eda_patch_check_complete is defined
+          - eda_patch_check_complete | bool
+          - eda_check_node1_curl_before is defined
+          - eda_check_node1_libcurl_before is defined
+          - eda_check_node2_curl_before is defined
+          - eda_check_node2_libcurl_before is defined
+        fail_msg: |-
+          Check phase artifact not found.
+          Verify phase requires successful Check phase execution.
+      run_once: true
+
+    - name: Validate inventory hosts
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | sort == [patch_target_host, verify_only_host] | sort
+        fail_msg: "Inventory must contain exactly {{ patch_target_host }} and {{ verify_only_host }}"
+      run_once: true
+
+    - name: Get current curl RPM version
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - curl
+      register: curl_after
+      changed_when: false
+
+    - name: Get current libcurl RPM version
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - libcurl
+      register: libcurl_after
+      changed_when: false
+
+    - name: Display post-patch RPM versions
+      ansible.builtin.debug:
+        msg: |-
+          Host: {{ inventory_hostname }}
+          curl: {{ curl_after.stdout }}
+          libcurl: {{ libcurl_after.stdout }}
+
+    - name: Verify patch target host (node1) RPM updates
+      when: inventory_hostname == patch_target_host
+      block:
+        - name: Check if patch was actually applied
+          ansible.builtin.set_fact:
+            _patch_was_applied: "{{ eda_apply_patch_applied | default(false) | bool }}"
+
+        - name: Verify curl was updated (if patch was applied)
+          ansible.builtin.assert:
+            that:
+              - curl_after.stdout != eda_check_node1_curl_before
+              - curl_after.stdout is search(expected_curl_version_prefix)
+            fail_msg: |-
+              curl was not updated to expected version on {{ inventory_hostname }}
+              Before: {{ eda_check_node1_curl_before }}
+              After: {{ curl_after.stdout }}
+              Expected: {{ expected_curl_version_prefix }}*
+          when: _patch_was_applied | bool
+
+        - name: Verify libcurl was updated (if patch was applied)
+          ansible.builtin.assert:
+            that:
+              - libcurl_after.stdout != eda_check_node1_libcurl_before
+              - libcurl_after.stdout is search(expected_libcurl_version_prefix)
+            fail_msg: |-
+              libcurl was not updated to expected version on {{ inventory_hostname }}
+              Before: {{ eda_check_node1_libcurl_before }}
+              After: {{ libcurl_after.stdout }}
+              Expected: {{ expected_libcurl_version_prefix }}*
+          when: _patch_was_applied | bool
+
+        - name: Verify RPMs unchanged (if patch was NOT applied)
+          ansible.builtin.assert:
+            that:
+              - curl_after.stdout == eda_check_node1_curl_before
+              - libcurl_after.stdout == eda_check_node1_libcurl_before
+            fail_msg: |-
+              RPM versions changed unexpectedly on {{ inventory_hostname }}
+              Patch was not applied (apply_patch=false), but RPMs changed.
+          when: not (_patch_was_applied | bool)
+
+        - name: Display node1 verification result
+          ansible.builtin.debug:
+            msg: |-
+              ✅ {{ inventory_hostname }} verification passed
+
+              {% if _patch_was_applied | bool %}
+              Patch was applied:
+                curl: {{ eda_check_node1_curl_before }} → {{ curl_after.stdout }}
+                libcurl: {{ eda_check_node1_libcurl_before }} → {{ libcurl_after.stdout }}
+              {% else %}
+              Patch was NOT applied (dry-run):
+                curl: {{ curl_after.stdout }} (unchanged)
+                libcurl: {{ libcurl_after.stdout }} (unchanged)
+              {% endif %}
+
+    - name: Verify verify-only host (node2) RPMs unchanged
+      when: inventory_hostname == verify_only_host
+      block:
+        - name: Verify curl unchanged on verify-only host
+          ansible.builtin.assert:
+            that:
+              - curl_after.stdout == eda_check_node2_curl_before
+            fail_msg: |-
+              curl was unexpectedly updated on verify-only host {{ inventory_hostname }}
+              Before: {{ eda_check_node2_curl_before }}
+              After: {{ curl_after.stdout }}
+              This host should NOT receive patches.
+
+        - name: Verify libcurl unchanged on verify-only host
+          ansible.builtin.assert:
+            that:
+              - libcurl_after.stdout == eda_check_node2_libcurl_before
+            fail_msg: |-
+              libcurl was unexpectedly updated on verify-only host {{ inventory_hostname }}
+              Before: {{ eda_check_node2_libcurl_before }}
+              After: {{ libcurl_after.stdout }}
+              This host should NOT receive patches.
+
+        - name: Display node2 verification result
+          ansible.builtin.debug:
+            msg: |-
+              ✅ {{ inventory_hostname }} verification passed
+
+              Verify-only host (should NOT be patched):
+                curl: {{ curl_after.stdout }} (unchanged)
+                libcurl: {{ libcurl_after.stdout }} (unchanged)
+
+    - name: Save Verify phase result
+      ansible.builtin.set_stats:
+        per_host: false
+        aggregate: false
+        data:
+          eda_patch_verify_complete: true
+          eda_verify_target_rhsa: "{{ target_rhsa }}"
+          eda_verify_node1_curl_after: "{{ hostvars[patch_target_host].curl_after.stdout }}"
+          eda_verify_node1_libcurl_after: "{{ hostvars[patch_target_host].libcurl_after.stdout }}"
+          eda_verify_node2_curl_after: "{{ hostvars[verify_only_host].curl_after.stdout }}"
+          eda_verify_node2_libcurl_after: "{{ hostvars[verify_only_host].libcurl_after.stdout }}"
+          eda_verify_node1_updated: "{{ hostvars[patch_target_host]._patch_was_applied | default(false) }}"
+          eda_verify_node2_unchanged: true
+      run_once: true
+
+    - name: Verify phase completed
+      ansible.builtin.debug:
+        msg: |-
+          ✅ EDA Patch Verify phase completed
+
+          Verification summary:
+          {{ patch_target_host }}:
+            {% if hostvars[patch_target_host]._patch_was_applied | default(false) | bool %}
+            - curl: {{ eda_check_node1_curl_before }} → {{ hostvars[patch_target_host].curl_after.stdout }}
+            - libcurl: {{ eda_check_node1_libcurl_before }} → {{ hostvars[patch_target_host].libcurl_after.stdout }}
+            - Status: ✅ Updated to fixed version
+            {% else %}
+            - curl: {{ hostvars[patch_target_host].curl_after.stdout }} (unchanged)
+            - libcurl: {{ hostvars[patch_target_host].libcurl_after.stdout }} (unchanged)
+            - Status: ⚠️  Patch not applied (dry-run mode)
+            {% endif %}
+
+          {{ verify_only_host }} (verify-only):
+            - curl: {{ hostvars[verify_only_host].curl_after.stdout }} (unchanged)
+            - libcurl: {{ hostvars[verify_only_host].libcurl_after.stdout }} (unchanged)
+            - Status: ✅ Correctly unchanged
+      run_once: true

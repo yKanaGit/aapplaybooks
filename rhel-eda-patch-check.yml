@@ -1,0 +1,162 @@
+---
+- name: EDA-triggered Patch Check (Pre-patch RPM versions and Satellite API validation)
+  hosts: all
+  gather_facts: false
+
+  vars:
+    # Target advisory and environment (passed from Job Template or Workflow)
+    target_rhsa: "RHSA-2023:7743"
+    target_content_view: "RHEL7-Patch-Demo"
+    target_lifecycle_environment: "RHEL7_QA"
+
+    # Target host for patch application (node1 only)
+    patch_target_host: "node1.example.com"
+
+    # Verification-only host (node2, should NOT be patched)
+    verify_only_host: "node2.example.com"
+
+  tasks:
+    - name: Validate inventory hosts
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | sort == [patch_target_host, verify_only_host] | sort
+        fail_msg: "Inventory must contain exactly {{ patch_target_host }} and {{ verify_only_host }}"
+      run_once: true
+
+    - name: Get current curl RPM version
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - curl
+      register: curl_before
+      changed_when: false
+
+    - name: Get current libcurl RPM version
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - libcurl
+      register: libcurl_before
+      changed_when: false
+
+    - name: Display pre-patch RPM versions
+      ansible.builtin.debug:
+        msg: |-
+          Host: {{ inventory_hostname }}
+          curl: {{ curl_before.stdout }}
+          libcurl: {{ libcurl_before.stdout }}
+
+    - name: Validate patch target host (node1 only)
+      when: inventory_hostname == patch_target_host
+      block:
+        - name: Verify Satellite connection settings
+          ansible.builtin.assert:
+            that:
+              - lookup('env', 'SATELLITE_URL') | length > 0
+              - lookup('env', 'SATELLITE_USERNAME') | length > 0
+              - lookup('env', 'SATELLITE_PASSWORD') | length > 0
+              - lookup('env', 'SATELLITE_ORGANIZATION_ID') | length > 0
+              - lookup('env', 'SATELLITE_LOCATION_ID') | length > 0
+            fail_msg: "Satellite Lightspeed API credential is not configured"
+
+        - name: Get host information from Satellite
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/v2/hosts?search=name%20%3D%20{{ inventory_hostname }}"
+            method: GET
+            user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+            password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+            force_basic_auth: true
+            validate_certs: "{{ not (satellite_insecure | default(false) | bool) }}"
+            return_content: true
+          register: satellite_host_response
+          no_log: true
+
+        - name: Extract host ID and environment info
+          ansible.builtin.set_fact:
+            _satellite_host: "{{ satellite_host_response.json.results[0] }}"
+            _satellite_host_id: "{{ satellite_host_response.json.results[0].id }}"
+            _satellite_content_view: "{{ satellite_host_response.json.results[0].content_facet_attributes.content_view.name }}"
+            _satellite_lifecycle_env: "{{ satellite_host_response.json.results[0].content_facet_attributes.lifecycle_environment.name }}"
+          when: satellite_host_response.json.results | length > 0
+
+        - name: Validate Content View and Lifecycle Environment
+          ansible.builtin.assert:
+            that:
+              - _satellite_content_view == target_content_view
+              - _satellite_lifecycle_env == target_lifecycle_environment
+            fail_msg: |-
+              Content View or Lifecycle Environment mismatch:
+              Expected: {{ target_content_view }} / {{ target_lifecycle_environment }}
+              Actual: {{ _satellite_content_view }} / {{ _satellite_lifecycle_env }}
+
+        - name: Get errata information for target RHSA
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/v2/hosts/{{ _satellite_host_id }}/errata?include_applicable=true&search=errata_id%20%3D%20{{ target_rhsa }}"
+            method: GET
+            user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+            password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+            force_basic_auth: true
+            validate_certs: "{{ not (satellite_insecure | default(false) | bool) }}"
+            return_content: true
+          register: satellite_errata_response
+          no_log: true
+
+        - name: Extract errata installable status
+          ansible.builtin.set_fact:
+            _errata_info: "{{ satellite_errata_response.json.results[0] | default({}) }}"
+            _errata_installable: "{{ (satellite_errata_response.json.results[0] | default({})).installable | default(false) }}"
+          when: satellite_errata_response.json.results | length > 0
+
+        - name: Validate RHSA is installable
+          ansible.builtin.assert:
+            that:
+              - _errata_installable | bool
+            fail_msg: |-
+              Target RHSA is not installable on {{ inventory_hostname }}:
+              RHSA: {{ target_rhsa }}
+              Installable: {{ _errata_installable }}
+              Content View: {{ _satellite_content_view }}
+              Lifecycle Environment: {{ _satellite_lifecycle_env }}
+
+        - name: Display Satellite validation result
+          ansible.builtin.debug:
+            msg: |-
+              ✅ Satellite API validation passed
+              Host: {{ inventory_hostname }}
+              Host ID: {{ _satellite_host_id }}
+              Content View: {{ _satellite_content_view }}
+              Lifecycle Environment: {{ _satellite_lifecycle_env }}
+              Target RHSA: {{ target_rhsa }}
+              Installable: {{ _errata_installable }}
+
+    - name: Save pre-patch RPM versions
+      ansible.builtin.set_stats:
+        per_host: false
+        aggregate: false
+        data:
+          eda_patch_check_complete: true
+          eda_check_target_rhsa: "{{ target_rhsa }}"
+          eda_check_target_cv: "{{ target_content_view }}"
+          eda_check_target_le: "{{ target_lifecycle_environment }}"
+          eda_check_node1_curl_before: "{{ hostvars[patch_target_host].curl_before.stdout }}"
+          eda_check_node1_libcurl_before: "{{ hostvars[patch_target_host].libcurl_before.stdout }}"
+          eda_check_node2_curl_before: "{{ hostvars[verify_only_host].curl_before.stdout }}"
+          eda_check_node2_libcurl_before: "{{ hostvars[verify_only_host].libcurl_before.stdout }}"
+      run_once: true
+
+    - name: Check phase completed
+      ansible.builtin.debug:
+        msg: |-
+          ✅ EDA Patch Check completed
+
+          Pre-patch RPM versions saved:
+          {{ patch_target_host }}:
+            - curl: {{ hostvars[patch_target_host].curl_before.stdout }}
+            - libcurl: {{ hostvars[patch_target_host].libcurl_before.stdout }}
+
+          {{ verify_only_host }} (verify-only):
+            - curl: {{ hostvars[verify_only_host].curl_before.stdout }}
+            - libcurl: {{ hostvars[verify_only_host].libcurl_before.stdout }}
+      run_once: true

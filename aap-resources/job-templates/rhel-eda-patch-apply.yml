@@ -1,0 +1,79 @@
+---
+# Job Template: RHEL-EDA-Patch-Apply
+#
+# EDA-triggered patch workflow - Apply phase
+# Applies security patch to target host (node1 only)
+#
+# Prerequisites:
+#   - Project: RHEL-Patch-Demo
+#   - Inventory: Workshop Inventory (must contain node1)
+#   - Credentials:
+#     - Workshop Credential (SSH access)
+#     - Satellite Lightspeed API (for pre-apply validation)
+#   - Execution Environment: Default execution environment
+#   - Successful Check phase (provides artifact data)
+
+name: RHEL-EDA-Patch-Apply
+
+organization: Default
+
+job_type: run
+
+inventory: Workshop Inventory
+
+project: RHEL-Patch-Demo
+
+playbook: rhel-eda-patch-apply.yml
+
+execution_environment: Default execution environment
+
+credentials:
+  - Workshop Credential
+  - Satellite Lightspeed API
+
+# Limit to node1 only (patch target)
+limit: "node1.example.com"
+
+# Default extra variables
+extra_vars:
+  # Target advisory
+  target_rhsa: "RHSA-2023:7743"
+
+  # Target environment
+  target_content_view: "RHEL7-Patch-Demo"
+  target_lifecycle_environment: "RHEL7_QA"
+
+  # Host roles
+  patch_target_host: "node1.example.com"
+
+  # Patch application flag (default: false for safety)
+  # Set to true to actually apply the patch
+  apply_patch: false
+
+  # TLS certificate verification
+  satellite_insecure: true
+
+# Job settings
+become_enabled: true  # Required for yum update
+forks: 0
+job_slice_count: 1
+timeout: 0
+verbosity: 0
+
+# Allow launching with prompted variables
+ask_variables_on_launch: false
+ask_limit_on_launch: false
+ask_tags_on_launch: false
+ask_skip_tags_on_launch: false
+ask_job_type_on_launch: false
+ask_inventory_on_launch: false
+ask_credential_on_launch: false
+ask_execution_environment_on_launch: false
+ask_labels_on_launch: false
+ask_forks_on_launch: false
+ask_job_slice_count_on_launch: false
+ask_timeout_on_launch: false
+ask_instance_groups_on_launch: false
+ask_diff_mode_on_launch: false
+ask_verbosity_on_launch: false
+ask_scm_branch_on_launch: false

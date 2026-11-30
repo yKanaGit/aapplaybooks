@@ -1,0 +1,76 @@
+---
+# Workflow: RHEL-Patch-EDA-Workflow
+#
+# EDA-triggered automated patch workflow
+# Check → Apply → Verify
+#
+# Prerequisites:
+#   - Job Templates:
+#     - RHEL-EDA-Patch-Check
+#     - RHEL-EDA-Patch-Apply
+#     - RHEL-EDA-Patch-Verify
+#   - Project: RHEL-Patch-Demo (must be synced)
+#   - Inventory: Workshop Inventory
+#   - Credentials: Workshop Credential, Satellite Lightspeed API
+#
+# Usage:
+#   - Triggered by ansible-rulebook upon Satellite Content View promotion event
+#   - Can also be manually launched from AAP UI for testing
+#   - Default behavior: dry-run (apply_patch=false)
+#   - To actually apply patch: set apply_patch=true in extra_vars
+
+name: RHEL-Patch-EDA-Workflow
+
+organization: Default
+
+description: "EDA-triggered automated security patch workflow: Check → Apply → Verify"
+
+# Workflow structure
+# Note: In AAP API, workflow nodes reference job_templates by name
+nodes:
+  - identifier: check
+    unified_job_template: RHEL-EDA-Patch-Check
+    success_nodes:
+      - apply
+
+  - identifier: apply
+    unified_job_template: RHEL-EDA-Patch-Apply
+    success_nodes:
+      - verify
+
+  - identifier: verify
+    unified_job_template: RHEL-EDA-Patch-Verify
+
+# Workflow settings
+ask_variables_on_launch: true  # Allow overriding extra_vars for testing
+ask_inventory_on_launch: false
+ask_scm_branch_on_launch: false
+ask_limit_on_launch: false
+ask_labels_on_launch: false
+ask_skip_tags_on_launch: false
+ask_tags_on_launch: false
+
+# Default extra variables for the entire workflow
+# Individual job templates will inherit and can override these
+extra_vars:
+  # Target advisory
+  target_rhsa: "RHSA-2023:7743"
+
+  # Target environment
+  target_content_view: "RHEL7-Patch-Demo"
+  target_lifecycle_environment: "RHEL7_QA"
+
+  # Host roles
+  patch_target_host: "node1.example.com"
+  verify_only_host: "node2.example.com"
+
+  # Patch application flag (default: false for safety)
+  # Set to true to actually apply the patch
+  apply_patch: false
+
+  # TLS certificate verification
+  satellite_insecure: true
+
+  # Expected fixed RPM versions for RHSA-2023:7743
+  expected_curl_version_prefix: "curl-7.29.0-59.el7_9.2"
+  expected_libcurl_version_prefix: "libcurl-7.29.0-59.el7_9.2"

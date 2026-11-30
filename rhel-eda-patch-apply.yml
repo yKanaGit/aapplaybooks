@@ -1,0 +1,172 @@
+---
+- name: EDA-triggered Patch Apply (Apply security patch to target host only)
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    # Target advisory and environment (must match Check phase)
+    target_rhsa: "RHSA-2023:7743"
+    target_content_view: "RHEL7-Patch-Demo"
+    target_lifecycle_environment: "RHEL7_QA"
+
+    # Target host for patch application (node1 only)
+    patch_target_host: "node1.example.com"
+
+    # Patch application flag (default: false for safety)
+    apply_patch: false
+
+  tasks:
+    - name: Verify Check phase completed successfully
+      ansible.builtin.assert:
+        that:
+          - eda_patch_check_complete is defined
+          - eda_patch_check_complete | bool
+          - eda_check_target_rhsa is defined
+          - eda_check_target_cv is defined
+          - eda_check_target_le is defined
+          - eda_check_node1_curl_before is defined
+          - eda_check_node1_libcurl_before is defined
+        fail_msg: |-
+          Check phase artifact not found or incomplete.
+          Apply phase requires successful Check phase execution.
+      run_once: true
+
+    - name: Validate target matches Check phase
+      ansible.builtin.assert:
+        that:
+          - eda_check_target_rhsa == target_rhsa
+          - eda_check_target_cv == target_content_view
+          - eda_check_target_le == target_lifecycle_environment
+        fail_msg: |-
+          Target mismatch between Check and Apply phases:
+          Check: {{ eda_check_target_rhsa }} / {{ eda_check_target_cv }} / {{ eda_check_target_le }}
+          Apply: {{ target_rhsa }} / {{ target_content_view }} / {{ target_lifecycle_environment }}
+      run_once: true
+
+    - name: Validate inventory contains only patch target host
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all == [patch_target_host]
+          - inventory_hostname == patch_target_host
+        fail_msg: |-
+          Apply phase must run on {{ patch_target_host }} only.
+          Current inventory: {{ ansible_play_hosts_all }}
+      run_once: true
+
+    - name: Pre-apply validation (re-check Satellite API)
+      when: apply_patch | bool
+      block:
+        - name: Verify Satellite connection settings
+          ansible.builtin.assert:
+            that:
+              - lookup('env', 'SATELLITE_URL') | length > 0
+              - lookup('env', 'SATELLITE_USERNAME') | length > 0
+              - lookup('env', 'SATELLITE_PASSWORD') | length > 0
+            fail_msg: "Satellite API credential is not configured"
+
+        - name: Get host information from Satellite (re-check)
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/v2/hosts?search=name%20%3D%20{{ inventory_hostname }}"
+            method: GET
+            user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+            password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+            force_basic_auth: true
+            validate_certs: "{{ not (satellite_insecure | default(false) | bool) }}"
+            return_content: true
+          register: satellite_host_response
+          no_log: true
+
+        - name: Extract host ID and environment info (re-check)
+          ansible.builtin.set_fact:
+            _satellite_host_id: "{{ satellite_host_response.json.results[0].id }}"
+            _satellite_content_view: "{{ satellite_host_response.json.results[0].content_facet_attributes.content_view.name }}"
+            _satellite_lifecycle_env: "{{ satellite_host_response.json.results[0].content_facet_attributes.lifecycle_environment.name }}"
+
+        - name: Re-validate Content View and Lifecycle Environment
+          ansible.builtin.assert:
+            that:
+              - _satellite_content_view == target_content_view
+              - _satellite_lifecycle_env == target_lifecycle_environment
+            fail_msg: |-
+              Content View or Lifecycle Environment changed since Check phase:
+              Expected: {{ target_content_view }} / {{ target_lifecycle_environment }}
+              Current: {{ _satellite_content_view }} / {{ _satellite_lifecycle_env }}
+
+        - name: Get errata information for target RHSA (re-check)
+          ansible.builtin.uri:
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/api/v2/hosts/{{ _satellite_host_id }}/errata?include_applicable=true&search=errata_id%20%3D%20{{ target_rhsa }}"
+            method: GET
+            user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+            password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+            force_basic_auth: true
+            validate_certs: "{{ not (satellite_insecure | default(false) | bool) }}"
+            return_content: true
+          register: satellite_errata_response
+          no_log: true
+
+        - name: Extract errata installable status (re-check)
+          ansible.builtin.set_fact:
+            _errata_installable: "{{ (satellite_errata_response.json.results[0] | default({})).installable | default(false) }}"
+
+        - name: Re-validate RHSA is installable
+          ansible.builtin.assert:
+            that:
+              - _errata_installable | bool
+            fail_msg: |-
+              Target RHSA is no longer installable on {{ inventory_hostname }}:
+              RHSA: {{ target_rhsa }}
+              This may indicate the patch was already applied or Content View changed.
+
+    - name: Apply security patch
+      ansible.builtin.command:
+        argv:
+          - yum
+          - -y
+          - update-minimal
+          - "--advisory={{ target_rhsa }}"
+      environment:
+        LC_ALL: C
+      register: patch_update
+      changed_when: "'Nothing to do' not in patch_update.stdout"
+      when: apply_patch | bool
+
+    - name: Display patch application result
+      ansible.builtin.debug:
+        msg: |-
+          {% if apply_patch | bool %}
+          ✅ Patch applied
+          RHSA: {{ target_rhsa }}
+          Host: {{ inventory_hostname }}
+          Changed: {{ patch_update.changed }}
+          {% else %}
+          ⚠️  Patch application skipped (apply_patch=false)
+          RHSA: {{ target_rhsa }}
+          Host: {{ inventory_hostname }}
+
+          To apply patch, set apply_patch=true in Job Template extra_vars
+          {% endif %}
+      when: patch_update is defined
+
+    - name: Save Apply phase result
+      ansible.builtin.set_stats:
+        per_host: false
+        aggregate: false
+        data:
+          eda_patch_apply_complete: true
+          eda_apply_target_rhsa: "{{ target_rhsa }}"
+          eda_apply_patch_applied: "{{ apply_patch | bool }}"
+          eda_apply_changed: "{{ patch_update.changed | default(false) }}"
+      when: apply_patch | bool
+
+    - name: Apply phase completed
+      ansible.builtin.debug:
+        msg: |-
+          ✅ EDA Patch Apply phase completed
+
+          Target: {{ inventory_hostname }}
+          RHSA: {{ target_rhsa }}
+          Patch applied: {{ apply_patch | bool }}
+          {% if apply_patch | bool %}
+          Changed: {{ patch_update.changed }}
+          {% endif %}
