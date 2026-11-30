@@ -2,6 +2,7 @@
 - name: EDA-triggered Patch Check (Pre-patch RPM versions and Satellite API validation)
   hosts: all
   gather_facts: false
+  any_errors_fatal: true
 
   vars:
     # Target advisory and environment (passed from Job Template or Workflow)
