@@ -1,0 +1,19 @@
+---
+# Inventory: Satellite-Demo-Inventory
+#
+# This inventory contains both localhost (for running Python scripts)
+# and the Satellite server (for baseline file storage).
+#
+# Prerequisites:
+#   - SSH access to Satellite server via Workshop Credential
+#   - Python 3 available on localhost
+
+name: Satellite-Demo-Inventory
+
+organization: Default
+
+description: Inventory for Satellite vulnerability demo with baseline storage
+
+# Hosts will be added programmatically:
+# - localhost (ansible_connection=local, ansible_python_interpreter={{ ansible_playbook_python }})
+# - satellite (ansible_host from lightspeed.env or manual input)

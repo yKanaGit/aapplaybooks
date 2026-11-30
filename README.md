@@ -600,3 +600,252 @@ yum updateinfo list available | grep RHSA-2023:7743
 - node3は操作対象外
 - RPMの更新・削除・ダウングレードは実施しません
 - ELSリポジトリは追加しません
+
+## CVE差分検知・Slack通知（AAP Job Template）
+
+新規CVEの自動検知とSlack通知をAAP Job Templateから実行できます。
+
+### 概要
+
+- **対象**: Satellite 6.18.3以降、Content View単位でのCVE管理
+- **目的**: 新規CVE検出時の自動通知（デモ・運用両対応）
+- **Job Template**: RHEL-Vulnerability-Diff
+- **ベースライン保存先**: Satellite上の `/var/lib/rhel-patch-demo/baseline/`
+- **実行モード**: initialize（初期化）、detect（検知・通知）、simulate（デモ用）
+
+### 機能
+
+**CVE差分検知**:
+1. Content Viewに影響する全CVE一覧を取得
+2. ベースライン（前回のCVE一覧）と比較
+3. 新規検出CVEを重要度・CVSSでランキング
+4. 上位10件（設定可能）の詳細情報とパッチ適用可否を取得
+5. Slack通知（TOP10形式）
+6. 通知成功後にベースライン更新
+
+**ベースライン管理**:
+- Satellite上の永続化領域に保存（Job実行間で共有）
+- Satellite/Organization/Content View単位で管理
+- API取得失敗時は更新しない（データ整合性保護）
+
+**デモ対応**:
+- simulateモード: 特定CVEを除外してベースライン保存
+- 次回detectで除外CVEが「新規検出」として通知される
+- 実データと模擬検知を区別可能
+
+### 実行モード
+
+**initialize（ベースライン初期化）**:
+```
+用途: 初回実行時、またはベースラインリセット
+処理: 現在の全CVEでベースライン作成
+通知: なし
+```
+
+**detect（差分検知・通知）**:
+```
+用途: 定期実行、新規CVE検出
+処理: 
+  1. ベースラインがない場合: initializeに自動切替
+  2. 新規CVEがない場合: 通知スキップ
+  3. 新規CVEあり: TOP10をSlack通知→ベースライン更新
+通知: あり（新規CVE検出時のみ）
+ベースライン更新: Slack通知成功後のみ
+```
+
+**simulate（デモ用CVE除外）**:
+```
+用途: デモシナリオ作成
+処理: 指定CVEを除外してベースライン保存
+通知: なし
+例: CVE-2022-43552を除外
+次回detect: CVE-2022-43552が「新規検出」として通知
+```
+
+### AAP Job Template設定
+
+**Satellite-Demo-Inventory**:
+- localhost: Python実行環境
+- satellite: ベースライン保存先
+
+**Credentials**:
+- Satellite Lightspeed API
+- Slack Incoming Webhook
+- Workshop Credential（Satellite SSH接続）
+
+**Survey（起動時選択）**:
+- 実行モード: detect / initialize / simulate
+- Content View: RHEL7-Patch-Demo（デフォルト）
+- 通知CVE件数: 10（デフォルト）
+- Slack通知実行: false / true
+- 除外CVE: デモ用（カンマ区切り）
+
+**Job Settings**:
+- 並列実行: 無効（ベースライン競合防止）
+- become: 有効（Satellite上のファイル操作に必要）
+
+### 使用例
+
+**初回実行（ベースライン作成）**:
+```
+AAP UI > Templates > RHEL-Vulnerability-Diff > Launch
+Survey:
+  - 実行モード: initialize
+  - Content View: RHEL7-Patch-Demo
+  - Slack通知実行: false
+
+結果: ベースライン作成、通知なし
+```
+
+**定期実行（新規CVE検知）**:
+```
+Survey:
+  - 実行モード: detect
+  - Content View: RHEL7-Patch-Demo
+  - Slack通知実行: true
+
+結果: 
+  - 新規CVEあり: TOP10をSlack通知、ベースライン更新
+  - 新規CVEなし: 通知なし、ベースライン維持
+```
+
+**デモシナリオ（新規CVE模擬）**:
+```
+1. simulateモードで特定CVEを除外
+   Survey:
+     - 実行モード: simulate
+     - Content View: RHEL7-Patch-Demo
+     - 除外CVE: CVE-2022-43552
+   結果: CVE-2022-43552を除外したベースライン保存
+
+2. detectモードで実行
+   Survey:
+     - 実行モード: detect
+     - Content View: RHEL7-Patch-Demo
+     - Slack通知実行: true
+   結果: CVE-2022-43552が新規検出として通知
+
+3. initializeモードでリセット
+   Survey:
+     - 実行モード: initialize
+   結果: 全CVEでベースライン再作成
+```
+
+### セットアップ手順
+
+**1. Inventory作成**（AAP UIまたはsetup script）:
+```bash
+# setup scriptで自動作成（将来実装）
+python3 setup-vulnerability-report.py
+
+# または手動作成
+AAP UI > Inventories > Add
+  Name: Satellite-Demo-Inventory
+  Hosts:
+    - localhost (ansible_connection=local)
+    - satellite (ansible_host=satellite.example.com, Workshop Credential)
+```
+
+**2. ベースライン保存先ディレクトリ作成**（Satellite上で実行）:
+```bash
+# Satellite serverで実行
+sudo mkdir -p /var/lib/rhel-patch-demo/baseline
+sudo chmod 755 /var/lib/rhel-patch-demo/baseline
+```
+
+**3. Job Template作成**（AAP UIまたはsetup script）:
+```bash
+# setup scriptで自動作成（将来実装）
+python3 setup-vulnerability-report.py
+
+# または手動作成
+AAP UI > Templates > Add job template
+  (aap-resources/job-templates/rhel-vulnerability-diff.ymlを参照)
+```
+
+**4. 初回実行**（ベースライン作成）:
+```
+AAP UI > Templates > RHEL-Vulnerability-Diff > Launch
+Survey: 実行モード = initialize
+```
+
+### Slack通知形式
+
+TOP10モードと同じ形式で通知：
+```
+Lightspeed on Satellite 脆弱性レポート | 上位 2 件
+
+データソース　Lightspeed on Satellite
+フィルター条件
+Content View: RHEL7-Patch-Demo
+
+*CVE-2022-43552*
+重要度: Low　CVSS: 5.9
+影響ホスト数: 3 台 → 絞り込み後: 2 台
+影響ホスト: node1.example.com (RHEL7_QA): 適用不可, node2.example.com (RHEL7_Prod): 適用不可
+対応 RHSA: RHSA-2023:7743
+```
+
+差分検知メタデータ（ログに記録、通知には非表示）:
+```
+diff_detection:
+  baseline_cve_count: 45
+  current_cve_count: 47
+  new_cve_count: 2
+  notification_cve_count: 2
+```
+
+### 制約と注意事項
+
+**ベースライン保存先**:
+- Satellite上の `/var/lib/rhel-patch-demo/baseline/` に保存
+- Job実行間で永続化（AAP Project/EE外）
+- Satellite削除・再構築時にクリア
+- 手動削除可能（initializeで再作成）
+
+**並列実行禁止**:
+- Job Templateで `allow_simultaneous: false` 設定
+- ベースラインの競合を防止
+
+**ベースライン更新条件**:
+- API取得が完全（`complete: true`）
+- Slack通知成功（`vulnerability_send_slack: true`の場合）
+- detectモードかつdry-runでない場合
+
+**未実装機能**:
+- AAP Scheduler連携（手動実行のみ）
+- EDA/Webhook連携
+- 複数Content Viewの同時管理
+- ベースライン履歴管理
+
+### トラブルシューティング
+
+**ベースラインが見つからない**:
+```
+原因: 初回実行またはファイル削除
+対処: initializeモードで実行
+```
+
+**並列実行エラー**:
+```
+原因: allow_simultaneous: false設定
+対処: 前回Jobの完了を待つ
+```
+
+**Satellite SSH接続失敗**:
+```
+原因: Workshop Credentialの設定不足
+対処: 
+  1. Inventoryでsatellite hostのansible_host設定確認
+  2. Workshop CredentialのSSH鍵確認
+  3. 手動SSH接続テスト: ssh -i <key> ec2-user@satellite
+```
+
+**ベースライン更新されない**:
+```
+原因: API取得失敗、Slack送信失敗、dry-runモード
+対処:
+  1. ログで`complete: false`を確認
+  2. Slack Webhook URLの確認
+  3. vulnerability_send_slack: trueを確認
+```
