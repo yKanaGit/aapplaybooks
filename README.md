@@ -100,18 +100,21 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
 | `setup-lightspeed.sh` | Lightspeed on-premises自動セットアップ |
 | `setup-vulnerability-report.py` | AAP リソース自動作成 |
 
-### 復元手順
+### 新規RHDP環境での推奨セットアップ手順
 
-**0. RHDP初回SSH接続の準備**（必要に応じて）
+以下の手順は、2026年11月30日に新規RHDP環境（Satellite 6.18.3、AAP Controller 4.5.30、RHEL 7.9×3）で検証済みです。
+
+**0. RHDP初回SSH接続の準備**（Macから実行）
 
    RHDPでは`.ssh/authorized_keys`が400（読み取り専用）の場合があります。
    
    ```bash
-   # SSH公開鍵をリモートホストに追加
-   ./bootstrap-ssh.sh ec2-user@bastion.example.com
+   # Mac上で実行
+   # SSH公開鍵をRHDP踏み台（Bastion）に追加
+   ./bootstrap-ssh.sh student@bastion-XXXXX.rhpds.opentlc.com
    
-   # カスタム公開鍵を使用
-   ./bootstrap-ssh.sh -i ~/.ssh/id_ed25519.pub ec2-user@bastion.example.com
+   # カスタム公開鍵を使用する場合
+   ./bootstrap-ssh.sh -i ~/.ssh/id_ed25519.pub student@bastion-XXXXX.rhpds.opentlc.com
    ```
 
    このスクリプトは：
@@ -121,21 +124,132 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
    - 元の権限に復元
    - パスワード不要の接続を検証
 
-1. **Lightspeed on Satelliteのセットアップ（シンプル版・推奨）**
+1. **lightspeed.env設定ファイルの作成**（Macから実行）
 
    ```bash
-   # lightspeed.envを作成（config/lightspeed.env.exampleを参照）
+   # Mac上で実行
+   # 新規環境の場合
    cp config/lightspeed.env.example lightspeed.env
-   # 編集: BASTION_HOST, SATELLITE_HOST等を設定
    
-   # 事前チェック（SSH接続、sudo、バージョン確認）
+   # 既存のlightspeed.envがある場合は上書きせず、以下を編集
+   vi lightspeed.env
+   ```
+
+   設定例（RHDP環境）:
+   ```bash
+   # 踏み台（Bastion）接続情報
+   BASTION_USER="student"
+   BASTION_HOST="bastion-XXXXX.rhpds.opentlc.com"
+   BASTION_PORT="22"
+   
+   # Satellite接続情報（踏み台経由）
+   SATELLITE_USER="ec2-user"
+   SATELLITE_HOST="satellite"
+   
+   # 複数ホストへのInsights Client設定
+   INSIGHTS_INSTALL_HOSTS="node1 node2 node3"
+   INSIGHTS_REGISTER_HOSTS="node1 node2"  # node3はELS検証用のため登録対象外
+   INSIGHTS_SSH_USER="ec2-user"
+   INSIGHTS_HOST_DOMAIN="example.com"
+   ```
+
+   **注意**: パスワード、トークンなどの秘密情報はこのファイルに保存しないでください。実行時に対話入力されます。
+
+2. **Lightspeed on Satelliteのセットアップ**（Macから実行）
+
+   ```bash
+   # Mac上で実行
+   # 事前チェック（SSH接続、sudo、Satelliteバージョン、リソース確認）
    ./setup-lightspeed-simple.sh lightspeed.env precheck
    
-   # 本実行（DNS設定、Registry認証、IoP インストール、Insights登録）
+   # 本実行（DNS設定、Registry認証、IoP インストール、VMaaS同期、Insights登録）
    ./setup-lightspeed-simple.sh lightspeed.env setup
    ```
 
-   シンプル版の特徴：
+   **実行時の対話入力**:
+   - Red Hat Registry認証（ユーザー名、パスワード）
+   
+   **検証済み結果** (2026-11-30):
+   - Satellite 6.18.3へのLightspeed on-premises導入
+   - IoP コンテナ19個起動
+   - node1〜node3への insights-client 3.1.9-1.el7_9 インストール
+   - node1, node2 の Insights登録・データ送信
+   - node3 の登録スキップ
+
+3. **Satellite脆弱性API動作確認**（Macから実行）
+
+   ```bash
+   # Mac上で実行
+   # 脆弱性データの取得確認（5-10分待機後）
+   python3 satellite_vulnerability.py \
+       --satellite-url https://satellite.example.com \
+       --username admin \
+       --password <password> \
+       --organization-id 1 \
+       --location-id 2 \
+       --top 10
+   ```
+
+   **検証済み結果** (2026-11-30):
+   - Satellite Lightspeed API による脆弱性情報取得成功
+
+4. **AAPリソース復元（RHEL パッチデモ）**（Macから実行）
+
+   ```bash
+   # Mac上で実行
+   # Dry-run
+   ./restore-demo.sh --dry-run
+   
+   # 本実行
+   ./restore-demo.sh
+   ```
+
+   **実行時の対話入力**:
+   - AAP URL、OAuth トークン
+   - Organization、Inventory、SSH Credential、Execution Environment
+   - GitHub プロジェクト設定
+
+   **検証済み結果** (2026-11-30):
+   - AAP Controller 4.5.30 へのリソース復元成功
+   - Project、Inventory、Job Template、Workflow 作成
+
+5. **脆弱性レポートリソース復元**（Macから実行）
+
+   ```bash
+   # Mac上で実行
+   # 環境変数設定
+   export AAP_URL="https://aap.example.com"
+   export AAP_TOKEN="your-oauth-token"
+   
+   # Dry-run
+   python3 setup-vulnerability-report.py --dry-run
+   
+   # 本実行
+   python3 setup-vulnerability-report.py
+   ```
+
+   **実行時の対話入力**:
+   - Satellite URL、ユーザー名、パスワード、Organization ID、Location ID
+   - Slack Webhook URL
+
+   **検証済み結果** (2026-11-30):
+   - 5つのAAPリソース作成成功
+     - Satellite Lightspeed API Credential Type
+     - Slack Incoming Webhook Credential Type
+     - Satellite Lightspeed API Credential
+     - Slack Incoming Webhook Credential
+     - RHEL-Vulnerability-Report Job Template
+
+6. **Slack通知動作確認**（AAP UIから実行）
+
+   ```
+   AAP UI > Templates > RHEL-Vulnerability-Report > Launch
+   ```
+
+   **検証済み結果** (2026-11-30):
+   - Slack通知成功
+
+### シンプル版の特徴（setup-lightspeed-simple.sh）
    - 動作確認済みの手動手順をベースにした実装
    - 設定ファイル必須（対話入力は最小限）
    - エラー時は停止（複雑なリトライなし）
@@ -159,6 +273,30 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
 
    後方互換性：既存の`NODE1_*`変数のみの設定でも動作します（単一ホストモード）
 
+### 未検証事項
+
+以下の機能は実装済みですが、実環境での動作確認は未完了です：
+
+- **bootstrap-ssh.shによるSSH初期設定の自動化**: 手動でのSSH設定は検証済み、スクリプト実行は未検証
+- **最新版setup-lightspeed-simple.shによる新規環境での全工程一括構築**: 個別フェーズは検証済み
+- **node3の実際の未登録状態の確認**: 登録スキップロジックは実装済み
+- **ELS CVE検知**: ELS環境構築スクリプトは実装済み、実際のCVE増加は未確認
+- **CVE通知とSlack承認フローの統合**: Slack通知は検証済み、パッチ適用承認フローは未統合
+- **パッチ適用と結果通知**: 手動パッチ適用は可能、自動化は未検証
+- **EDA連携**: 未実装
+- **新規CVEの差分検知・定期実行**: 差分検知ロジックは未実装、Schedule設定は未検証
+
+### Satellite Lightspeed API サポート上の注意事項
+
+本ツールは**Satellite内部UI向けAPI**を使用しています。このAPIは：
+
+- **Technology Preview**: 本番環境での使用は推奨されません
+- **サポート対象外**: Red Hat サポートの対象外です
+- **互換性保証なし**: Satelliteのアップグレードで予告なく変更される可能性があります
+- **代替API**: 将来的にPublic APIが提供される可能性があります
+
+詳細は [docs/satellite-vulnerability.md](docs/satellite-vulnerability.md) を参照してください。
+
    **既存版（詳細な事前チェック・検証が必要な場合）:**
 
    ```bash
@@ -174,36 +312,15 @@ ansible-playbook -i localhost, --syntax-check slack_notify.yml
    - 複数の実行モード（full/satellite-only/client-only/verify）
    - 豊富なエラーハンドリングとリトライ機構
 
-2. **AAP脆弱性通知リソースのセットアップ**
+### Job Template の主要パラメータ
 
-   ```bash
-   # 環境変数設定
-   export AAP_URL="https://aap.example.com"
-   export AAP_TOKEN="your-oauth-token"
-   export SATELLITE_URL="https://satellite.example.com"
-   export SATELLITE_USERNAME="admin"
-   export SATELLITE_PASSWORD="your-password"
-   export SATELLITE_ORGANIZATION_ID="1"
-   export SATELLITE_LOCATION_ID="2"
-   export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/..."
-   
-   # Dry-run
-   python3 setup-vulnerability-report.py --dry-run
-   
-   # 実行
-   python3 setup-vulnerability-report.py
-   ```
+RHEL-Vulnerability-Report Job Template の Extra Variables:
 
-3. **Job Templateの実行**
-
-   AAP UIで `RHEL-Vulnerability-Report` Job Templateを実行します。
-
-   主要なExtra Variables:
-   - `vulnerability_cve`: 特定のCVE ID（空=top Nモード）
-   - `vulnerability_top`: 上位N件（デフォルト: 10）
-   - `vulnerability_date_filter`: none / first_detected / public_date
-   - `vulnerability_lookback_days`: 遡り日数（デフォルト: 7）
-   - `vulnerability_send_slack`: Slack実送信（デフォルト: false）
+- `vulnerability_cve`: 特定のCVE ID（空=top Nモード）
+- `vulnerability_top`: 上位N件（デフォルト: 10）
+- `vulnerability_date_filter`: none / first_detected / public_date
+- `vulnerability_lookback_days`: 遡り日数（デフォルト: 7）
+- `vulnerability_send_slack`: Slack実送信（デフォルト: false）
 
 ### ドキュメント
 
