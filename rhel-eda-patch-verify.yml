@@ -33,6 +33,29 @@
           Verify phase requires successful Check phase execution.
       run_once: true
 
+    - name: Verify Apply phase completed successfully
+      ansible.builtin.assert:
+        that:
+          - eda_patch_apply_complete is defined
+          - eda_patch_apply_complete | bool
+          - eda_apply_target_rhsa is defined
+          - eda_apply_patch_applied is defined
+        fail_msg: |-
+          Apply phase artifact not found or incomplete.
+          Verify phase requires successful Apply phase execution.
+          Missing artifact does NOT indicate dry-run mode.
+      run_once: true
+
+    - name: Validate Apply phase target matches
+      ansible.builtin.assert:
+        that:
+          - eda_apply_target_rhsa == target_rhsa
+        fail_msg: |-
+          Target RHSA mismatch between Apply and Verify phases:
+          Apply: {{ eda_apply_target_rhsa }}
+          Verify: {{ target_rhsa }}
+      run_once: true
+
     - name: Validate inventory hosts
       ansible.builtin.assert:
         that:
@@ -76,7 +99,7 @@
           ansible.builtin.assert:
             that:
               - curl_after.stdout != eda_check_node1_curl_before
-              - curl_after.stdout is search(expected_curl_version_prefix)
+              - curl_after.stdout.startswith(expected_curl_version_prefix)
             fail_msg: |-
               curl was not updated to expected version on {{ inventory_hostname }}
               Before: {{ eda_check_node1_curl_before }}
@@ -88,7 +111,7 @@
           ansible.builtin.assert:
             that:
               - libcurl_after.stdout != eda_check_node1_libcurl_before
-              - libcurl_after.stdout is search(expected_libcurl_version_prefix)
+              - libcurl_after.stdout.startswith(expected_libcurl_version_prefix)
             fail_msg: |-
               libcurl was not updated to expected version on {{ inventory_hostname }}
               Before: {{ eda_check_node1_libcurl_before }}

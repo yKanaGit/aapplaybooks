@@ -71,15 +71,30 @@
             validate_certs: "{{ not (satellite_insecure | default(false) | bool) }}"
             return_content: true
           register: satellite_host_response
+          delegate_to: localhost
+          become: false
           no_log: true
+
+        - name: Validate host search results
+          ansible.builtin.assert:
+            that:
+              - satellite_host_response.json.results is defined
+              - satellite_host_response.json.results | length == 1
+              - satellite_host_response.json.results[0].name == inventory_hostname
+            fail_msg: |-
+              Host search returned unexpected results:
+              Search: name = {{ inventory_hostname }}
+              Results count: {{ satellite_host_response.json.results | default([]) | length }}
+              Expected: Exactly 1 result with matching hostname
 
         - name: Extract host ID and environment info
           ansible.builtin.set_fact:
             _satellite_host: "{{ satellite_host_response.json.results[0] }}"
             _satellite_host_id: "{{ satellite_host_response.json.results[0].id }}"
+            # NOTE: The following JSON paths are UNVERIFIED
+            # Run docs/satellite-api-verification.md curl commands to confirm actual structure
             _satellite_content_view: "{{ satellite_host_response.json.results[0].content_facet_attributes.content_view.name }}"
             _satellite_lifecycle_env: "{{ satellite_host_response.json.results[0].content_facet_attributes.lifecycle_environment.name }}"
-          when: satellite_host_response.json.results | length > 0
 
         - name: Validate Content View and Lifecycle Environment
           ansible.builtin.assert:
@@ -101,13 +116,26 @@
             validate_certs: "{{ not (satellite_insecure | default(false) | bool) }}"
             return_content: true
           register: satellite_errata_response
+          delegate_to: localhost
+          become: false
           no_log: true
+
+        - name: Validate errata search results
+          ansible.builtin.assert:
+            that:
+              - satellite_errata_response.json.results is defined
+              - satellite_errata_response.json.results | length == 1
+              - satellite_errata_response.json.results[0].errata_id == target_rhsa
+            fail_msg: |-
+              Errata search returned unexpected results:
+              Search: errata_id = {{ target_rhsa }}
+              Results count: {{ satellite_errata_response.json.results | default([]) | length }}
+              Expected: Exactly 1 result with matching RHSA ID
 
         - name: Extract errata installable status
           ansible.builtin.set_fact:
-            _errata_info: "{{ satellite_errata_response.json.results[0] | default({}) }}"
-            _errata_installable: "{{ (satellite_errata_response.json.results[0] | default({})).installable | default(false) }}"
-          when: satellite_errata_response.json.results | length > 0
+            _errata_info: "{{ satellite_errata_response.json.results[0] }}"
+            _errata_installable: "{{ satellite_errata_response.json.results[0].installable | default(false) }}"
 
         - name: Validate RHSA is installable
           ansible.builtin.assert:

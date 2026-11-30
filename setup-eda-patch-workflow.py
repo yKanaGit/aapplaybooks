@@ -185,6 +185,7 @@ def setup_job_templates(controller, dry_run):
     ]
 
     created = []
+    updated = []
     skipped = []
 
     for template_file in template_files:
@@ -223,35 +224,50 @@ def setup_job_templates(controller, dry_run):
         for cred_name in template_def.get("credentials", []):
             cred = controller.find("credentials", f"Credential: {cred_name}", name=cred_name)
             if not cred:
-                if dry_run:
-                    missing_credentials.append(cred_name)
-                else:
-                    print(f"  ⚠️  Credential '{cred_name}' not found. Skipping credential association.")
+                missing_credentials.append(cred_name)
             else:
-                credentials.append(cred["id"])
+                credentials.append(cred)
+
+        # Fail if required credentials don't exist
+        if missing_credentials:
+            raise SetupError(f"Required credentials not found: {', '.join(missing_credentials)}")
 
         # Check if template exists
         existing_template = controller.find("job_templates", f"Job Template: {template_name}", name=template_name)
 
         if existing_template:
-            if dry_run:
-                print(f"  [SKIP] {template_name} (exists, ID: {existing_template['id']})")
+            # Verify and add missing credentials
+            existing_cred_ids = {c["id"] for c in existing_template.get("summary_fields", {}).get("credentials", [])}
+            missing_cred_assocs = [c for c in credentials if c["id"] not in existing_cred_ids]
+
+            if missing_cred_assocs:
+                if dry_run:
+                    print(f"  [UPDATE] {template_name} (exists, ID: {existing_template['id']})")
+                    print(f"    Missing credential associations: {', '.join(c['name'] for c in missing_cred_assocs)}")
+                else:
+                    print(f"  ✓ {template_name} (exists, ID: {existing_template['id']})")
+                    for cred in missing_cred_assocs:
+                        controller.create(f"job_templates/{existing_template['id']}/credentials/",
+                                         f"Associate credential {cred['name']} to {template_name}",
+                                         {"id": cred["id"]})
+                        print(f"    ✅ Associated missing credential: {cred['name']}")
+                updated.append(template_name)
             else:
-                print(f"  ✓ {template_name} (exists, ID: {existing_template['id']})")
-            skipped.append(template_name)
+                if dry_run:
+                    print(f"  [SKIP] {template_name} (exists, ID: {existing_template['id']}, complete)")
+                else:
+                    print(f"  ✓ {template_name} (exists, ID: {existing_template['id']}, complete)")
+                skipped.append(template_name)
             continue
 
         # Create template
         if dry_run:
-            if missing_credentials:
-                print(f"  [CREATE] {template_name} (requires credentials to be created first)")
-                print(f"    Missing credentials: {', '.join(missing_credentials)}")
-            else:
-                print(f"  [CREATE] {template_name}")
+            print(f"  [CREATE] {template_name}")
             print(f"    Organization: {template_def['organization']}")
             print(f"    Inventory: {template_def['inventory']}")
             print(f"    Project: {template_def['project']}")
             print(f"    Playbook: {template_def['playbook']}")
+            print(f"    Credentials: {', '.join(c['name'] for c in credentials)}")
             created.append(template_name)
             continue
 
@@ -274,15 +290,15 @@ def setup_job_templates(controller, dry_run):
         print(f"  ✅ Created {template_name} (ID: {template_id})")
 
         # Associate credentials
-        for cred_id in credentials:
+        for cred in credentials:
             controller.create(f"job_templates/{template_id}/credentials/",
                              f"Associate credential to {template_name}",
-                             {"id": cred_id})
+                             {"id": cred["id"]})
 
         print(f"  ✅ Associated {len(credentials)} credentials")
         created.append(template_name)
 
-    return {"created": created, "updated": [], "skipped": skipped}
+    return {"created": created, "updated": updated, "skipped": skipped}
 
 
 def setup_workflow(controller, dry_run):
@@ -306,11 +322,78 @@ def setup_workflow(controller, dry_run):
     existing_workflow = controller.find("workflow_job_templates", f"Workflow: {workflow_name}", name=workflow_name)
 
     if existing_workflow:
-        if dry_run:
-            print(f"  [SKIP] {workflow_name} (exists, ID: {existing_workflow['id']})")
+        workflow_id = existing_workflow["id"]
+
+        # Get existing workflow nodes
+        existing_nodes = controller.rows(f"workflow_job_templates/{workflow_id}/workflow_nodes/",
+                                        f"Workflow nodes for {workflow_name}")
+        existing_node_map = {node["identifier"]: node for node in existing_nodes}
+
+        # Check for missing nodes
+        missing_nodes = []
+        for node_def in workflow_def["nodes"]:
+            if node_def["identifier"] not in existing_node_map:
+                missing_nodes.append(node_def)
+
+        # Check for missing links
+        missing_links = []
+        for node_def in workflow_def["nodes"]:
+            if "success_nodes" in node_def and node_def["identifier"] in existing_node_map:
+                parent_node = existing_node_map[node_def["identifier"]]
+                existing_success_node_ids = {sn["id"] for sn in parent_node.get("success_nodes", [])}
+
+                for child_identifier in node_def["success_nodes"]:
+                    if child_identifier in existing_node_map:
+                        child_node_id = existing_node_map[child_identifier]["id"]
+                        if child_node_id not in existing_success_node_ids:
+                            missing_links.append((node_def["identifier"], child_identifier))
+
+        if missing_nodes or missing_links:
+            if dry_run:
+                print(f"  [UPDATE] {workflow_name} (exists, ID: {workflow_id})")
+                if missing_nodes:
+                    print(f"    Missing nodes: {', '.join(n['identifier'] for n in missing_nodes)}")
+                if missing_links:
+                    print(f"    Missing links: {', '.join(f'{p} → {c}' for p, c in missing_links)}")
+            else:
+                print(f"  ✓ {workflow_name} (exists, ID: {workflow_id})")
+
+                # Create missing nodes
+                for node_def in missing_nodes:
+                    jt = controller.find("job_templates", f"Job Template: {node_def['unified_job_template']}",
+                                        name=node_def["unified_job_template"])
+                    if not jt:
+                        raise SetupError(f"Job Template '{node_def['unified_job_template']}' not found for workflow node")
+
+                    node_payload = {
+                        "identifier": node_def["identifier"],
+                        "unified_job_template": jt["id"],
+                    }
+
+                    node_result = controller.create(f"workflow_job_templates/{workflow_id}/workflow_nodes/",
+                                                   f"Create workflow node: {node_def['identifier']}",
+                                                   node_payload)
+                    existing_node_map[node_def["identifier"]] = node_result
+                    print(f"    ✅ Created missing node: {node_def['identifier']}")
+
+                # Create missing links
+                for parent_identifier, child_identifier in missing_links:
+                    parent_node_id = existing_node_map[parent_identifier]["id"]
+                    child_node_id = existing_node_map[child_identifier]["id"]
+                    controller.create(f"workflow_job_template_nodes/{parent_node_id}/success_nodes/",
+                                     f"Link {parent_identifier} → {child_identifier}",
+                                     {"id": child_node_id})
+                    print(f"    ✅ Created missing link: {parent_identifier} → {child_identifier}")
         else:
-            print(f"  ✓ {workflow_name} (exists, ID: {existing_workflow['id']})")
-        return {"created": [], "updated": [], "skipped": [workflow_name]}
+            if dry_run:
+                print(f"  [SKIP] {workflow_name} (exists, ID: {workflow_id}, complete)")
+            else:
+                print(f"  ✓ {workflow_name} (exists, ID: {workflow_id}, complete)")
+
+        if not (missing_nodes or missing_links):
+            return {"created": [], "updated": [], "skipped": [workflow_name]}
+        else:
+            return {"created": [], "updated": [workflow_name], "skipped": []}
 
     # Create workflow
     if dry_run:
@@ -440,16 +523,20 @@ Prerequisites:
 
         total_created = (len(templates_result["created"]) +
                         len(workflow_result["created"]))
+        total_updated = (len(templates_result["updated"]) +
+                        len(workflow_result["updated"]))
         total_skipped = (len(templates_result["skipped"]) +
                         len(workflow_result["skipped"]))
 
         if args.dry_run:
             print(f"Would create: {total_created} resources")
-            print(f"Already exist: {total_skipped} resources")
+            print(f"Would update: {total_updated} resources (add missing credentials/nodes/links)")
+            print(f"Already complete: {total_skipped} resources")
             print("\nRun without --dry-run to apply changes")
         else:
             print(f"Created: {total_created} resources")
-            print(f"Skipped: {total_skipped} resources (already exist)")
+            print(f"Updated: {total_updated} resources (added missing credentials/nodes/links)")
+            print(f"Skipped: {total_skipped} resources (already complete)")
 
         print("\n✅ Setup completed successfully")
         return 0
