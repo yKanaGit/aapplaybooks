@@ -1,5 +1,7 @@
 # 設定と秘密情報の管理
 
+> 旧Slack承認方式の設定資料です。現行RHDPデモの認証情報とEDAの管理は [SETUP-DEMO.md](SETUP-DEMO.md) を参照してください。
+
 ファイルに保存するのは非秘密設定だけです。`aap-config/demo.local.example.json` は Git で管理する設定例で、Git 管理外の `.demo-local/config.json` のひな型でもあります。必要ならプレースホルダーのままコピーできます。
 
 ```zsh

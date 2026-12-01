@@ -1,5 +1,7 @@
 # Lightspeed on-premises 再構築の自動化
 
+> 別方式のLightspeed再構築資料です。現行のRHDP統合セットアップとInsights対象ホストは [SETUP-DEMO.md](../SETUP-DEMO.md) を参照してください。
+
 RHDP環境を再払い出しした際に、Lightspeed on-premisesのインストールと管理対象RHELのInsights Client設定を自動的に再現するツールです。
 
 ## 目次

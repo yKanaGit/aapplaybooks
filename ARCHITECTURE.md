@@ -1,40 +1,107 @@
-# RHEL Patch Demo の構成
+# 現行RHDPデモのアーキテクチャ
 
-OpenTLC の AAP が RHEL の RHSA 確認と Workflow を実行し、Mac の Slack Bolt が Slack の承認操作を AAP に伝えます。デモ運用で確認済みの構成は Automation Controller 4.5.30 と従来型 `/api/v2/` です。ツールは AAP 2.5／2.6 の Gateway API も判定します。
+`RHEL-Patch-Demo` はAAP ControllerのGit Projectです。ControllerはGitHubの `main` から定義されたPlaybookを同期し、各Job Templateを実行環境（Execution Environment）で実行します。RHDPの `ansible-1` はMacからのSSHの踏み台であり、この構成ではAAPの接続先とOSS `ansible-rulebook` の実行ホストも兼ねます。
 
 ```mermaid
 flowchart LR
-    A["AAP 管理画面 · RHEL-Slack-Notification"] -->|"模擬検知を Job 成果物に出力"| B["Mac · run-demo.sh --serve · Slack Bolt"]
-    B -->|"CVE・RHSA・ホスト・重要度・検知元・イベント ID"| S["Slack 専用通知"]
-    S -->|"期限内の許可ユーザーによる承認"| B
-    B -->|"対象を再検証して一度だけ起動"| W["RHEL-Patch-Slack-Workflow"]
-    W --> C["Check · 単一ホストと RHSA を再確認"]
-    C -->|"成功経路と確認済みイベント ID"| P["Apply · パッチ適用スキップ"]
-    P -->|"成功経路と適用スキップの記録"| V["Verify · 適用後の RHSA と RPM を照会"]
-    C -->|"適用前の成果物"| B
-    V -->|"適用後の成果物"| B
-    B -->|"結果を元通知に返信"| S
+    mac["Mac<br/>setup-demo.sh / AAP GUI"] -->|SSH| bastion
+    mac -->|HTTPS| aap
+    mac -->|HTTPS Satellite API| sat
+    git["GitHub<br/>main"] -->|Git over HTTPS| aap
+
+    subgraph rhdp["RHDP"]
+        subgraph ansible1["ansible-1"]
+            bastion["Bastion SSH"]
+            aap["AAP Controller<br/>RHEL-Patch-Demo Project"]
+            eda["OSS ansible-rulebook<br/>ansible.eda.webhook"]
+        end
+        sat["Satellite<br/>Lightspeed / Content View / Webhook"]
+        n1["node1<br/>QA / パッチ対象"]
+        n2["node2<br/>Prod / 比較対象"]
+        n3["node3<br/>Insights Client導入"]
+    end
+
+    bastion -->|SSH| sat
+    bastion -->|SSH| n1
+    bastion -->|SSH| n2
+    bastion -->|SSH| n3
+    aap -->|HTTPS API / SSH| sat
+    sat -->|HTTP POST / Bearer| eda
+    eda -->|HTTPS / OAuth| aap
+    aap -->|SSH| n1
+    aap -->|SSH| n2
+    n1 -->|Insights / レポジトリ| sat
+    n2 -->|Insights / レポジトリ| sat
+    aap -->|HTTPS POST| slack["Slack Incoming Webhook"]
 ```
 
-復元ツールは、手動デモ用の `RHEL-Patch-Workflow`（Check → AAP Approval → Apply）と、統合用の `RHEL-Patch-Slack-Workflow`（Check → Apply → Verify）を別々に作成します。既存の手動 Workflow の設定を変更しません。統合デモの入口は `RHEL-Slack-Notification`、手動デモの待ち受けは `start-slack-demo.sh` です。
+Git ProjectはAAPからGitHubを取得します。Macの復元処理もGitHub APIで共通PlaybookのSCM上の内容を照合します。
 
-統合デモでは設定の単一ホストと RHSA を固定し、Slack のボタン値は通知とイベント ID の照合にだけ使います。承認者、期限、通知先をイベント記録に紐づけます。AAP 用の変数は記録済みイベントから組み立てます。Check が RHSA を確認すると、そのイベント ID を Apply に渡します。Apply でも同じイベントと対象を検証します。 [Controller の Workflow 変数と Artifacts](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.4/html/automation_controller_user_guide/controller-workflows)
+| コンポーネント | 役割 |
+| --- | --- |
+| Lightspeed on Satellite | Insights Clientを登録したホストの情報と同期済みのCVEデータから脆弱性を評価します。デモ1はLightspeed APIからCVE・影響ホストを取得し、SatelliteのErrata APIも参照します。 |
+| Satellite Content View | ソース `RHEL7` からデモ用 `RHEL7-Patch-Demo` を構成します。初期状態では `RHEL7_Dev` の版に対象RHSAが含まれ、`RHEL7_QA` と `RHEL7_Prod` は対象RHSAを除いた同じ版を使います。実行時にはライフサイクル環境から版を特定します。 |
+| node1 / node2 / node3 | `node1.example.com` はQAのパッチ適用・リセット対象です。`node2.example.com` はProdの比較対照で、CheckとVerifyで観測します。node1とnode2はInsights Clientを登録します。node3はクライアントをインストールするだけで、登録とパッチWorkflowの対象外です。 |
+| AAP Controller | Project、Inventory、Credential、各Job Template、Workflowを管理します。Satellite APIの資格情報とSlack URLはAAP CredentialからPlaybookへ渡されます。SatelliteへのSSHはWorkshop Credentialを使います。 |
+| Satellite Webhook | 昇格成功イベントをテンプレート `Katello Promote JSON` でJSON化し、Bastionの内部アドレスへ `POST /endpoint`（TCP 5000）で送ります。送信先アドレスはBastionからSatelliteへの経路に基づき検出します。 |
+| OSS ansible-rulebook | イベントをBearer認証し、組織、Content View、QAへの昇格、タスク成功を確認します。Prod、Dev、Libraryを含むイベントはルール条件を満たしません。該当時はAAP OAuth Tokenで `RHEL-Patch-EDA-Workflow` を `apply_patch=true` で起動します。 |
+| Slack Incoming Webhook | CVE差分とパッチ結果の通知先です。どちらもAAPの `Slack Incoming Webhook` Credentialから同じURLを使用します。 |
 
-## ファイル分類
+## デモ1のデータフロー
 
-| 分類 | ファイル | 用途 |
-| --- | --- | --- |
-| 運用の入口 | `restore-demo.sh`、`run-demo.sh`、`start-slack-demo.sh` | 設定復元、統合実行、手動起動済み Approval の検索 |
-| 共通設定 | `demo_config.py`、`aap-config/demo.local.example.json` | 設定の検証と保存、非秘密項目のひな型 |
-| 現行復元定義 | `aap-config/current-settings.yml`、`rhel-patch-demo-restore/aap-config/demo-vars.yml` | リソース構成と既定値。Check・Apply・Verify は `apply_patch: false` |
-| 復元実装と補助入口 | `rhel-patch-demo-restore/restore_demo.py`、`restore_aap.yml`、`requirements.yml` | REST API による作成と、Slack 通知テンプレートの Extra Variables の調整。Playbook は既定で定義を検査。追加 Collection は空 |
-| AAP の Project が取得する Playbook | `rhel_patch.yml`、`slack_notify.yml` | RHSA と関連 RPM の照会、模擬 CVE の成果物出力 |
-| Mac で使う Slack 連携 | `slack-bolt/run_demo.py`、`start_demo.py`、`slack_app.py`、`controller.py`、`requirements.txt` | 承認対象の選択、Socket Mode、AAP API、Python 依存関係 |
-| ローカル検証 | `rhel-patch-demo-restore/test_restore_demo.py`、`slack-bolt/test_*.py` | 模擬 API と設定の回帰テスト |
-| 旧版・対象外 | `apply_patch: true` が残る Git 履歴の `current-settings.yml`、`slack_approval_rulebook.yml` | 旧設定は復元に使わず、現行作業ツリーを使用。Rulebook は別系統の EDA サンプル |
+```mermaid
+sequenceDiagram
+    actor U as デモ担当者
+    participant A as AAP / RHEL-Vulnerability-Diff
+    participant S as Satellite / Lightspeed
+    participant W as Slack Incoming Webhook
 
-旧版から設定を取り込む際は現行 `current-settings.yml` を残し、環境差分はローカル設定に記録してください。復元ツールと検証 Playbook は `apply_patch: true` の定義を拒否します。Schedule と EDA は今回の復元範囲外です。
+    U->>A: initialize または simulate
+    A->>S: HTTPSで対象Content ViewのCVEを取得
+    A->>S: SSHでベースラインを保存
+    U->>A: detect
+    A->>S: HTTPSで最新CVEと参照可能なErrata状態を取得
+    A->>S: SSHでベースラインを取得
+    A->>A: CVE差分を重要度とCVSSで順位付け
+    alt 新規CVEあり、Slack送信あり
+        A->>W: HTTPSで通知
+        W-->>A: 成功応答
+        A->>S: SSHでベースラインを更新
+    else 新規CVEあり、Slack送信なし
+        A-->>U: Job出力に通知プレビュー
+    else 新規CVEなし
+        A-->>U: 通知スキップ
+    end
+```
 
-統合ランナーは起動前と Slack 承認直前に、統合用 Workflow 構成と、Project に同期された Playbook のコミットを検査します。現行 Playbook は設定が `true` なら停止し、更新コマンドを含みません。Mac にイベント、通知、起動の状態を記録し、起動や投稿の結果が未確定な場合は自動再送を止めます。
+ベースラインはSatelliteの `/var/lib/rhel-patch-demo/baseline/` にあり、Satellite URL、組織ID、Content View名で識別します。`simulate` は現在のCVE一覧から指定CVEを除外したベースラインを保存します。
 
-Check と Verify は同じイベント ID・ホスト・RHSA に紐づく成果物を保存します。Slack Bolt は Workflow の各ジョブの状態を取得し、同じ範囲の RPM を比較できた場合にバージョンの変更有無を示します。RHSA が適用候補に表示されない場合も、脆弱性解消は未確認として扱います。 [DNF の updateinfo 出力仕様](https://dnf.readthedocs.io/en/latest/command_ref.html#updateinfo-command)
+## デモ2とリセットのデータフロー
+
+```mermaid
+sequenceDiagram
+    actor U as デモ担当者
+    participant A as AAP Controller
+    participant S as Satellite
+    participant E as ansible-rulebook
+    participant R as node1 / node2
+    participant W as Slack Incoming Webhook
+
+    U->>A: RHEL-Content-View-Promote / promote
+    A->>S: Devの版をQAへ昇格
+    S->>E: 昇格成功Webhook
+    E->>A: RHEL-Patch-EDA-Workflowを起動
+    A->>S: Check / ApplyでErrataを確認
+    A->>R: Checkで両ホストのRPMを取得
+    A->>R: Applyでnode1に対象パッチを適用
+    A->>R: Verifyでnode1の更新とnode2の未変更を確認
+    A->>W: Notifyで確認結果を送信
+    U->>E: ルールブックを停止
+    U->>A: RHEL-Patch-Demo-Reset / reset
+    A->>S: Prodの版を特定し、必要ならQAへ戻す
+    A->>R: 必要ならnode1のcurlとlibcurlをダウングレード
+    A->>S: QA配置、DevとProdの維持、Errataを確認
+    U->>E: ルールブックを起動
+```
+
+QAを旧版へ戻す昇格もイベントを発生させ得るため、リセット前にはルールブックを停止します。パッチのリセットと、デモ1のベースライン初期化は別のAAP Job Templateで行います。 [デモ操作手順](DEMO-GUIDE.md)

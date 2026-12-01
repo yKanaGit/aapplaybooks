@@ -1,5 +1,7 @@
 # AAP統合ガイド - Lightspeed on Satellite脆弱性レポート
 
+> 脆弱性レポート機能の開発時点のAAP構築資料です。現行のAAP構築は [SETUP-DEMO.md](../SETUP-DEMO.md)、デモ操作は [DEMO-GUIDE.md](../DEMO-GUIDE.md) を参照してください。
+
 ## 概要
 
 このガイドでは、Lightspeed on Satelliteの脆弱性情報取得とSlack通知処理をAAP 2.4のJob Templateとして実行する方法を説明します。

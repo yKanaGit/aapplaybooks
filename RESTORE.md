@@ -1,5 +1,7 @@
 # 新しい OpenTLC 環境への復元
 
+> 旧Slack承認方式の復元・動作確認資料です。現行の統合構築は [SETUP-DEMO.md](SETUP-DEMO.md) のPhase 4を参照してください。
+
 ## 1. 新環境を確認
 
 1. OpenTLC でサンドボックスを開き、AAP Controller または Gateway の HTTPS ベース URL を確認します。

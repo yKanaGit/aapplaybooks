@@ -1,21 +1,48 @@
-# トラブルシューティング
+# 現行RHDPデモのトラブルシューティング
 
-| 症状 | 確認と対処 |
-| --- | --- |
-| Gateway 側の ping が HTTP 404 | AAP 2.4／Controller 4.5.x は従来型 `/api/v2/` を使います。ツールが Gateway の 404 後に切り替えることと、URL がベース URL であることを確認します。 |
-| AAP API が HTTP 401 または 403 | URL と同じ環境で発行したトークンか、有効期限、scope、対象リソースの権限を確認します。復元用と承認用の OAuth は別です。 |
-| TLS 接続に失敗 | 証明書チェーン、Mac の Python が参照する CA、プロキシを確認します。 |
-| `ModuleNotFoundError: No module named 'yaml'` | 実行する仮想環境を有効にし、`python3 -m pip install -r slack-bolt/requirements.txt` と `python3 -m pip check` を実行します。 |
-| GitHub の内容が違うと表示されるが `git diff` は空 | 旧 raw URL は以前の Blob を返す事例がありました。現行ツールは指定ブランチのコミットを Contents API で照合します。出力の両 Blob SHA、ファイルパス、改行、文字コードを確認します。 |
-| Slack 承認通知が届かない | `./run-demo.sh --serve` の監視開始を確認してから通知 Job を実行します。Job が成功し、成果物に `demo_vulnerability_event` があることを確認します。旧版の通知 Playbook が同期されている場合は、成果物出力版に同期し、`restore-demo.sh` で Extra Variables を移行します。 |
-| 通知 Job の成果物が復元定義と一致しない | `./run-demo.sh --inspect-notification-job JOB_ID` で、成果物の有無と項目ごとの型・一致状況を確認します。AAP への GET だけを行い、Slack 投稿やローカル状態ファイルの操作は発生しません。`notification_job_id` が文字列なら、Project を整数型で出力する修正版 Playbook に同期し、サービスを再起動して新しい通知 Job で確認します。 |
-| 候補がゼロ | AAP でデモ Workflow が実行中か、Check の成功後に Approval に到達したか、期限切れや処理済みでないか、サービスユーザーが参照・承認できるかを確認します。起動ツールは検索結果と理由を表示します。 |
-| `--serve` が汎用エラーで終了 | 更新版の `slack_app.py --diagnose --workflow-job-id <ID> --approval-id <ID>` で、AAP の HTTP ステータス、Slack API コード、失敗段階を確認します。ID は実際の値を指定します。診断モードは Slack に投稿しません。 |
-| `missing_scope`／`not_in_channel` | Bot の `chat:write`、Workspace、チャンネルへの招待を確認します。Socket Mode 側は App Token と `connections:write` を確認します。 |
-| Slack のボタン操作が拒否される | 対応する専用通知、Workspace と許可ユーザー ID、承認状態を確認します。独立通知のボタンからは Approval を特定できません。 |
-| 通知が記録済み、または投稿結果が未確定と表示 | 設定していたチャンネルと既定の状態 DB を確認します。保存済み通知なら再利用されます。結果不明なら Slack 上で両 ID を検索し、再投稿する前に既存通知を確認します。 |
-| 旧設定に `apply_patch: true` がある | 現行の `aap-config/current-settings.yml` と AAP の両パッチテンプレートで `apply_patch: false` を確認します。復元ツールが検出した既存設定の競合は AAP 側で内容を確認して対応します。 |
-| 統合デモで同期済み Playbook の照合に失敗 | 現行の読み取り専用 `rhel_patch.yml` が公開 GitHub にあり、AAP Project がその版へ同期済みかを確認します。Update Revision on Launch と Allow Branch Override は無効にします。 |
-| 統合デモで Workflow 起動結果が未確定 | `./run-demo.sh --status` で実行履歴を読み取ります。起動結果を確認するまで自動再送は止まります。 |
-| 統合デモで Slack 投稿や接続が失敗 | 承認前の通知や接続に失敗しても AAP は起動しません。保存済み通知があれば同じ設定で再利用します。起動後の結果は `--status` で確認します。 |
-| Slack で承認した後に Check が失敗 | AAP の Check Job で対象ホスト、RHSA、有効な Inventory を確認します。Check が失敗すると Apply の成功経路には進みません。結果は元通知のスレッドと `--status` で確認できます。 |
+構築が止まったら `setup-demo.sh` が出力したPhaseと、失敗したコマンドやAAPのタスク名を記録します。原因を直して同じRHDPドメインで再開します。以下では、過去の検証や実装で確認できた事実と、新しい環境で同じ症状が出た場合に調べる候補を分けています。
+
+## SSH鍵認証と引用符
+
+- **確認済み。** 旧bootstrapでは公開鍵をリモートシェルへ渡すときの引用符処理に問題がありました。現行版は公開鍵をシェル用にエスケープし、登録後にBatchModeの接続で確認します。SatelliteのSSHは `ec2-user@satellite`、HTTPS APIは `admin` です。コミット `65cda51` と `44ff515` に修正があります。
+- **確認する候補。** Macで選んだ公開鍵に対応する秘密鍵がSSH設定やAgentから使えるか、Bastionのユーザー・ポート、ホスト鍵の信頼状態、Bastion側の `authorized_keys` と権限を確認します。Phase 2以降で失敗する場合は、Bastionから内部ホストへの認証と `sudo -n` も確認します。既知ホスト鍵の変更が表示された場合は、払い出し先と指紋を確認します。
+
+## LightspeedのCVEメタデータとVMaaS
+
+- **確認済み。** CVEマップ取得は `iop-cvemap-download.service`、VMaaSは `iop-service-vuln-vmaas-sync.service` で確認します。VMaaSの完了は直近実行の `Result=success`、`ExecMainStatus=0`、`ActiveState=inactive` と、同じ実行のログにある `Fetched … CVEs from VMaaS`、`Finished syncing CVE metadata`、`VMaaS sync finished` で判定します。差分同期では取得リポジトリが0件でも成立します。過去にはreposcan実行中の429と、RHEL 8のreposcanでのPostgreSQLの `stack depth limit exceeded` が記録されています。後者はVMaaS成功ログの有無で判断します。コミット `1f5a3ed`、`eac47b9`、`7da9357` を参照してください。
+- **確認する候補。** 同期が終わらない場合は、先行reposcanの進行状況、CVEマップ取得の終了状態、Satelliteからの名前解決・通信、Registry認証、IoPコンテナの稼働を確認します。サービスの `inactive` 表示だけでは成功かどうか判断できません。
+
+Satellite上で状態を参照するコマンドです。直近実行の時刻とログを照合します。
+
+```bash
+sudo systemctl show iop-cvemap-download.service -p Result -p ExecMainStatus -p ActiveState
+sudo systemctl show iop-service-vuln-vmaas-sync.service -p Result -p ExecMainStatus -p ActiveState -p ExecMainStartTimestamp
+sudo journalctl -u iop-cvemap-download.service -n 60 --no-pager
+sudo journalctl -u iop-service-vuln-vmaas-sync.service -n 100 --no-pager
+```
+
+同期が成功してInsights設定だけが残っている場合、`setup-lightspeed-simple.sh <設定> hosts` で導入・登録・アップロードをやり直せます。参照だけなら `verify` を使います。
+
+## Hammer JSONとErrata状態
+
+- **確認済み。** Satellite 6.18.3ではHammerの出力形式とオプションに合わせた修正が必要でした。空配列は改行を含む場合があり、文字列比較では誤判定します。現行のセットアップはJSONの型と件数を検査し、Content View版は発行前後のIDの差分から決定します。コミット `f6278ad`、`7e39397`、`c3ece83` を参照してください。
+- **確認する候補。** JSONパースエラーでは、Hammerの終了コードとエラー表示、対象SatelliteのCLIバージョン、組織と検索条件を確認します。APIのErrata確認では `/api/v2/hosts/<HOST_ID>/errata` と `include_applicable=true` を使うPlaybookを参照してください。 [Satellite API検証記録](docs/satellite-api-verification.md)
+- **確認済み。** Applicableは対象ホストに関連するErrata、Installableはそのホストが現在のContent View・利用可能コンテンツで取得できるErrataの区別です。初期のQA／Prodでは対象がApplicableかつInstallableではない状態が期待値です。パッケージ情報の鮮度によりSatellite側の表示が実際のリポジトリ状態と合わない場合がありました。
+- **確認する候補。** 対象ホストのContent View、ライフサイクル環境、RPMと更新対象リポジトリを照合し、`katello-host-tools` とアップロードの状態を確認します。参照は `setup-patch-demo.sh <設定> verify` で行います。管理者が再送信を判断した場合は該当ホストで `katello-enabled-repos-upload --force` と `katello-package-upload --force` を実行し、反映を待って再検証します。コマンドが未導入なら対象リポジトリとパッケージの導入状況を確認します。
+
+## AAP API認証
+
+- **確認済み。** 復元とセットアップスクリプトはController APIの `ping/` で経路を判定し、`me/` でOAuth認証を確認します。Gateway配下は `/api/controller/v2/`、AAP 2.4のController直結は `/api/v2/` です。方式の切り替えは先に試した経路が404だった場合です。
+- **確認する候補。** 401なら払い出し先とトークン発行先の一致、期限・失効、入力内容を確認します。403なら `Write` スコープと、発行ユーザーの対象Organization、ProjectやTemplateの作成・更新、Workflow実行権限を確認します。HTTPSエラーなら名前解決、経路、証明書の信頼を確認します。AAP GUIでProject同期と必要なPlaybookの一覧も確認できます。 [トークン発行手順](SETUP-DEMO.md#2-aap-oauth-tokenを発行する)
+
+## EDA起動とWebhook
+
+- **確認済み。** AAP認証トークンはRulebookプロセスへ `EDA_CONTROLLER_TOKEN` として渡します。Satelliteからのイベント用Bearer Tokenは別途設定されます。`manage-rulebook.sh check` は管理対象のPIDがTCP 5000を待ち受けているかを確認します。コミット `8da390b` と `44ff515` を参照してください。
+- **起動失敗の候補。** Bastionで `cd ~/eda-demo` の後、`./manage-rulebook.sh status`、`./manage-rulebook.sh check` と `ss -ltnp 'sport = :5000'` を確認します。別プロセスによるポート使用、Java 17、仮想環境、ルールブックとcollectionの配置、`credentials.env` の所有者と `600` 権限を調べます。詳細は `./manage-rulebook.sh logs` を参照し、共有前に認証情報やヘッダーが含まれていないことを確認します。
+- **Webhook未着の候補。** Satellite GUIで `EDA-Content-View-Promote` が有効か、イベントが昇格成功か、宛先がSatelliteから到達できるBastion内部アドレスのTCP 5000にある `/endpoint` かを確認します。受信側が401を返す場合は、保存済みBearerの一致を設定検証で確認します。値の目視比較や再送は不要です。イベントを受信してもAAPが起動しない場合は、対象組織・Content ViewとQAだけへの昇格がルール条件に合うか、AAP認証・Workflow実行権限を確認します。すでにQAへ昇格済みの場合は昇格Jobがスキップされ、新規イベントは発生しません。
+
+## Content Viewの反映遅延とリセット再開
+
+- **確認済み。** 昇格タスクが成功した直後に版の詳細APIに環境割り当てが未反映だったケースと、環境リストが空の応答を受けたケースがありました。リセットでは対象の版IDを使って詳細APIを5秒間隔で再確認し、QAへの反映とDev／Prodの維持を検証します。過去の環境ではForeman TasksのAPIパスも修正しています。コミット `03b3992` と `3bafd82` を参照してください。
+- **確認する候補。** 昇格Jobが途中で止まったら、同じ操作を繰り返す前にSatelliteのタスク状態とQAの現在の版、AAPで起動済みのWorkflowを確認します。応答が遅い場合とタスクが失敗した場合では調べる箇所が異なります。
+- **リセットを再実行する。** ルールブックを停止したまま、未完了の昇格タスクがないこと、DevとProdの版、QAの配置、node1のRPMを確認します。AAPで `RHEL-Patch-Demo-Reset` の `reset_mode=dry-run` を実行し、原因を解消してから `reset_mode=reset` で再実行します。すでにQAがProdと同じ版なら昇格が省略され、node1が所定の旧RPMならダウングレードが省略されます。最終確認が成功してからルールブックを再起動します。 [リセット操作手順](DEMO-GUIDE.md#デモリセットと再実施)
