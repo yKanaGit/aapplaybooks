@@ -169,23 +169,89 @@ exit
 
 #### 1. Lightspeed on-premises初期セットアップ
 
+**通常セットアップ（全Phase実行）**:
 ```bash
-# 対話形式（推奨）
-./setup-lightspeed-simple.sh lightspeed.env
-
-# または詳細モード
-./setup-lightspeed.sh lightspeed.env
+# source lightspeed.env で環境変数を読み込み済みであること
+./setup-lightspeed-simple.sh lightspeed.env setup
 ```
 
 **実施内容**:
-- Lightspeed on-premisesコンテナセットアップ
-- Satellite Lightspeed API設定
-- ホスト登録
-- Content View設定
+- Phase 1: DNS設定
+- Phase 2: Red Hat Registryログイン
+- Phase 3: Lightspeed on-premisesインストール
+- Phase 4: 脆弱性データ同期
+  - reposcan処理との競合を回避
+  - CVE map download
+  - VMaaS reposcan
+  - CVEとリポジトリ情報の取得確認
+- Phase 5: Insights Client導入・登録
 
 **確認方法**:
 - Satellite UI: Hosts → Insights → すべてのホストが登録済み
 - Satellite UI: Content Views → RHEL7-Patch-Demo確認
+
+**トラブルシューティング - HTTP 429エラー**:
+
+Phase 4で以下のエラーが発生した場合：
+```
+⚠ HTTP 429: Another task already in progress
+```
+
+原因:
+- Lightspeed初回起動時にreposcan処理が自動実行される
+- スクリプトからの同期要求と競合
+
+対処方法:
+```bash
+# 1. ansible-1にSSHログイン
+ssh -p ${BASTION_PORT} ${BASTION_USER}@${BASTION_HOST}
+
+# 2. Satelliteにログイン
+ssh ${SATELLITE_USER}@${SATELLITE_HOST}
+
+# 3. reposcan処理の完了を確認
+sudo systemctl status iop-service-vuln-vmaas-reposcan.service
+# Status: inactive (dead) になるまで待つ（5-10分程度）
+
+# 4. VMaaS Syncを手動実行
+sudo systemctl start iop-service-vuln-vmaas-sync.service
+
+# 5. 同期完了を確認
+sudo systemctl status iop-service-vuln-vmaas-sync.service
+# Status: inactive (dead) になればOK
+
+# 6. 同期結果を確認
+sudo journalctl -u iop-service-vuln-vmaas-sync.service --no-pager | grep -E "Synced.*CVEs|Synced.*repositories"
+# 例: Synced 68997 CVEs, Synced 10 repositories
+
+# 7. ホスト登録から再開
+exit  # Satelliteから抜ける
+exit  # ansible-1から抜ける
+
+# Macから再実行（hostsモード）
+./setup-lightspeed-simple.sh lightspeed.env hosts
+```
+
+**ホスト登録のみ実行（hostsモード）**:
+
+Lightspeed導入済みで脆弱性データ同期済みの環境に対して、Phase 5（Insights Client導入・登録）とFinal Verificationのみを実行:
+
+```bash
+./setup-lightspeed-simple.sh lightspeed.env hosts
+```
+
+前提条件:
+- Lightspeedコンテナが起動済み（7個以上）
+- 脆弱性データが同期済み（VMaaS Web APIにCVEデータが存在）
+
+**既知の問題**:
+
+Phase 4のreposcan中に以下のエラーが発生する場合がありますが、同期結果には影響しません:
+```
+PostgreSQL: stack depth limit exceeded
+```
+
+このエラーはRHEL 8リポジトリのパッケージ関連付け処理で発生しますが、reposcanは自動的にリトライして最終的に成功します。
 
 #### 2. AAP Lightspeed Credential Type作成
 

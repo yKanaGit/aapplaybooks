@@ -19,20 +19,24 @@ Simple Lightspeed on-premises setup for RHDP environments.
 
 Arguments:
   CONFIG_FILE    Configuration file (default: lightspeed.env)
-  MODE           Operation mode: setup|precheck (default: setup)
+  MODE           Operation mode: setup|hosts|precheck (default: setup)
 
 Examples:
   # Precheck only (SSH, sudo, Satellite version, resources)
   ./$(basename "$0") lightspeed.env precheck
 
-  # Full setup
+  # Full setup (all phases)
   ./$(basename "$0") lightspeed.env setup
   ./$(basename "$0")  # Same as above with default config
+
+  # Hosts-only mode (Phase 5 and verification only)
+  # Use when Lightspeed is installed and vulnerability data is synced
+  ./$(basename "$0") lightspeed.env hosts
 
 Configuration file must define:
   BASTION_USER, BASTION_HOST, BASTION_PORT
   SATELLITE_USER, SATELLITE_HOST
-  NODE1_USER, NODE1_HOST, NODE1_HOSTNAME
+  NODE1_USER, NODE1_HOST, NODE1_HOSTNAME (or INSIGHTS_* variables)
 
 EOF
     exit 0
@@ -188,14 +192,60 @@ if [[ "${MODE}" == "precheck" ]]; then
     exit 0
 fi
 
+# === HOSTS MODE ===
+if [[ "${MODE}" == "hosts" ]]; then
+    echo "=== Lightspeed Hosts-only Setup ===" >&2
+    echo "Verifying Lightspeed installation and vulnerability data sync..." >&2
+    echo "" >&2
+
+    # Check IoP installation
+    iop_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        container_count=\$(podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | { grep iop || true; } | wc -l)
+        echo \${container_count}
+    ")
+    iop_status=$(echo "${iop_status}" | tr -d ' ')
+
+    if [[ "${iop_status}" -lt 7 ]]; then
+        echo "✗ Lightspeed is not fully installed (found ${iop_status} containers, expected >= 7)" >&2
+        echo "Run with 'setup' mode first to install Lightspeed" >&2
+        exit 1
+    fi
+    echo "✓ Lightspeed is installed (${iop_status} containers running)" >&2
+
+    # Check vulnerability data sync
+    echo "Checking vulnerability data sync status..." >&2
+    vmaas_check=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        # Check VMaaS Web API for CVE data
+        response=\$(curl -s http://localhost:8080/api/v3/cves | head -c 1000)
+        if echo \"\${response}\" | grep -q '\"cve_list\"'; then
+            # Count entries (rough estimate)
+            cve_count=\$(echo \"\${response}\" | grep -o '\"' | wc -l)
+            echo \"SYNCED:\${cve_count}\"
+        else
+            echo \"NOT_SYNCED\"
+        fi
+    " 2>/dev/null || echo "ERROR")
+
+    if [[ "${vmaas_check}" == NOT_SYNCED ]] || [[ "${vmaas_check}" == ERROR ]]; then
+        echo "✗ Vulnerability data is not synced" >&2
+        echo "Run with 'setup' mode first to sync vulnerability data" >&2
+        exit 1
+    fi
+    echo "✓ Vulnerability data is synced" >&2
+    echo "" >&2
+
+    # Jump to Phase 5
+fi
+
 # === SETUP MODE ===
-if [[ "${MODE}" != "setup" ]]; then
-    echo "Error: Invalid mode '${MODE}'. Use 'setup' or 'precheck'" >&2
+if [[ "${MODE}" != "setup" ]] && [[ "${MODE}" != "hosts" ]]; then
+    echo "Error: Invalid mode '${MODE}'. Use 'setup', 'hosts', or 'precheck'" >&2
     exit 1
 fi
 
-echo "=== Lightspeed on-premises Simple Setup ===" >&2
-echo "" >&2
+if [[ "${MODE}" == "setup" ]]; then
+    echo "=== Lightspeed on-premises Simple Setup ===" >&2
+    echo "" >&2
 
 # Phase 1: DNS Setup
 echo "=== Phase 1: DNS Setup ===" >&2
@@ -332,75 +382,287 @@ fi
 
 echo "" >&2
 
-# Phase 4: Sync Vulnerability Data
-echo "=== Phase 4: Sync Vulnerability Data ===" >&2
+fi  # End of setup mode (Phase 1-3)
 
-# Start CVE map download service
-echo "Starting CVE map download..." >&2
-ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-    systemctl start iop-cvemap-download.service
-"
+# Phase 4: Sync Vulnerability Data (for setup mode only)
+if [[ "${MODE}" == "setup" ]]; then
+    echo "=== Phase 4: Sync Vulnerability Data ===" >&2
+    echo "" >&2
 
-# Wait for CVE map download to complete
-echo "Waiting for CVE map download (max 2 minutes)..." >&2
-max_wait=120
-elapsed=0
-while (( elapsed < max_wait )); do
-    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-cvemap-download.service 2>/dev/null || true")
-    if [[ "${service_status}" == "inactive" ]] || [[ "${service_status}" == "failed" ]]; then
-        if [[ "${service_status}" == "failed" ]]; then
-            echo "⚠ CVE map download service failed, continuing..." >&2
+    # Step 1: Check for existing reposcan process
+    echo "Checking for existing reposcan processes..." >&2
+    reposcan_check=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        # Check podman logs for recent reposcan activity
+        if podman logs --since 10m iop-service-vuln-vmaas-reposcan 2>/dev/null | grep -q 'Starting to sync'; then
+            echo 'REPOSCAN_ACTIVE'
         else
-            echo "✓ CVE map download completed" >&2
+            # Check if service is running
+            if systemctl is-active iop-service-vuln-vmaas-reposcan.service >/dev/null 2>&1; then
+                echo 'SERVICE_ACTIVE'
+            else
+                echo 'IDLE'
+            fi
         fi
-        break
+    " 2>/dev/null || echo "UNKNOWN")
+
+    if [[ "${reposcan_check}" == "REPOSCAN_ACTIVE" ]] || [[ "${reposcan_check}" == "SERVICE_ACTIVE" ]]; then
+        echo "⚠ Reposcan process is active. Waiting for it to complete..." >&2
+        echo "This may take 5-10 minutes. Checking every 30 seconds..." >&2
+
+        # Wait for reposcan to complete
+        max_wait=600
+        elapsed=0
+        while (( elapsed < max_wait )); do
+            check=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+                if systemctl is-active iop-service-vuln-vmaas-reposcan.service >/dev/null 2>&1; then
+                    echo 'RUNNING'
+                else
+                    echo 'STOPPED'
+                fi
+            " 2>/dev/null || echo "UNKNOWN")
+
+            if [[ "${check}" == "STOPPED" ]]; then
+                echo "✓ Reposcan process completed" >&2
+                break
+            fi
+
+            sleep 30
+            elapsed=$((elapsed + 30))
+            echo "  Still waiting... (${elapsed}s / ${max_wait}s)" >&2
+        done
+
+        if (( elapsed >= max_wait )); then
+            echo "⚠ Reposcan still running after ${max_wait}s" >&2
+            echo "Proceeding anyway, but sync may fail with HTTP 429..." >&2
+        fi
+
+        # Wait additional time for DB changes to be reflected in VMaaS Web API
+        echo "Waiting for database changes to be reflected (30s)..." >&2
+        sleep 30
+    else
+        echo "✓ No active reposcan process detected" >&2
     fi
-    sleep 5
-    elapsed=$((elapsed + 5))
-done
+    echo "" >&2
 
-if (( elapsed >= max_wait )); then
-    echo "⚠ CVE map download still running after ${max_wait}s, continuing..." >&2
-fi
+    # Step 2: CVE map download
+    echo "Starting CVE map download..." >&2
+    cvemap_result=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        systemctl start iop-cvemap-download.service 2>&1
+    " 2>&1 || echo "START_FAILED")
 
-# Start VMaaS sync service
-echo "Starting VMaaS vulnerability sync..." >&2
-ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-    systemctl start iop-service-vuln-vmaas-sync.service
-"
+    if echo "${cvemap_result}" | grep -qi "failed"; then
+        echo "✗ CVE map download service failed to start" >&2
+        echo "Error: ${cvemap_result}" >&2
+        exit 1
+    fi
 
-# Wait for VMaaS sync to complete
-echo "Waiting for VMaaS sync (max 5 minutes)..." >&2
-max_wait=300
-elapsed=0
-sync_completed=false
+    # Wait for CVE map download to complete
+    echo "Waiting for CVE map download (max 3 minutes)..." >&2
+    max_wait=180
+    elapsed=0
+    while (( elapsed < max_wait )); do
+        service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-cvemap-download.service 2>/dev/null || echo 'unknown'")
 
-while (( elapsed < max_wait )); do
-    service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-service-vuln-vmaas-sync.service 2>/dev/null || true")
-
-    if [[ "${service_status}" == "inactive" ]] || [[ "${service_status}" == "failed" ]]; then
-        # Check exit status
-        exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown'")
-
-        if [[ "${exit_code}" == "0" ]]; then
-            echo "✓ VMaaS sync completed successfully" >&2
-            sync_completed=true
+        if [[ "${service_status}" == "inactive" ]]; then
+            # Check if it succeeded
+            exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-cvemap-download.service --value 2>/dev/null || echo '1'")
+            if [[ "${exit_code}" == "0" ]]; then
+                echo "✓ CVE map download completed" >&2
+                break
+            else
+                echo "✗ CVE map download failed (exit: ${exit_code})" >&2
+                exit 1
+            fi
         elif [[ "${service_status}" == "failed" ]]; then
-            echo "✗ VMaaS sync failed (exit: ${exit_code})" >&2
-        else
-            echo "✓ VMaaS sync finished (exit: ${exit_code})" >&2
-            sync_completed=true
+            echo "✗ CVE map download service failed" >&2
+            exit 1
         fi
-        break
+
+        sleep 5
+        elapsed=$((elapsed + 5))
+    done
+
+    if (( elapsed >= max_wait )); then
+        echo "✗ CVE map download timeout after ${max_wait}s" >&2
+        exit 1
+    fi
+    echo "" >&2
+
+    # Step 3: VMaaS reposcan sync
+    echo "Starting VMaaS reposcan..." >&2
+
+    # Record start time to avoid reading old logs
+    sync_start_time=$(date +%s)
+
+    sync_result=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        systemctl start iop-service-vuln-vmaas-sync.service 2>&1
+    " 2>&1 || echo "START_FAILED")
+
+    if echo "${sync_result}" | grep -qi "Another task already in progress"; then
+        echo "⚠ HTTP 429: Another reposcan task is in progress" >&2
+        echo "Waiting for existing task to complete..." >&2
+
+        # Wait for existing task
+        max_wait=600
+        elapsed=0
+        while (( elapsed < max_wait )); do
+            # Try to start again
+            retry_result=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+                systemctl start iop-service-vuln-vmaas-sync.service 2>&1
+            " 2>&1 || echo "RETRY_FAILED")
+
+            if ! echo "${retry_result}" | grep -qi "Another task already in progress"; then
+                echo "✓ Reposcan sync started successfully" >&2
+                break
+            fi
+
+            sleep 30
+            elapsed=$((elapsed + 30))
+            echo "  Still waiting for existing task... (${elapsed}s / ${max_wait}s)" >&2
+        done
+
+        if (( elapsed >= max_wait )); then
+            echo "✗ Failed to start reposcan sync: existing task did not complete" >&2
+            exit 1
+        fi
+    elif echo "${sync_result}" | grep -qi "failed"; then
+        echo "✗ VMaaS sync service failed to start" >&2
+        echo "Error: ${sync_result}" >&2
+        exit 1
+    else
+        echo "✓ VMaaS sync started" >&2
     fi
 
-    sleep 10
-    elapsed=$((elapsed + 10))
-done
+    # Wait for reposcan to complete
+    echo "Waiting for VMaaS reposcan (max 10 minutes)..." >&2
+    max_wait=600
+    elapsed=0
 
-if ! ${sync_completed} && (( elapsed >= max_wait )); then
-    echo "⚠ VMaaS sync timeout after ${max_wait}s, continuing..." >&2
-fi
+    while (( elapsed < max_wait )); do
+        service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-service-vuln-vmaas-sync.service 2>/dev/null || echo 'unknown'")
+
+        if [[ "${service_status}" == "inactive" ]]; then
+            # Check exit code
+            exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo '1'")
+
+            if [[ "${exit_code}" == "0" ]]; then
+                echo "✓ VMaaS reposcan completed" >&2
+                break
+            else
+                echo "✗ VMaaS reposcan failed (exit: ${exit_code})" >&2
+                # Show recent logs
+                echo "Recent logs:" >&2
+                ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "journalctl -u iop-service-vuln-vmaas-sync.service --since '5 minutes ago' --no-pager | tail -20" >&2
+                exit 1
+            fi
+        elif [[ "${service_status}" == "failed" ]]; then
+            echo "✗ VMaaS reposcan service failed" >&2
+            exit 1
+        fi
+
+        sleep 10
+        elapsed=$((elapsed + 10))
+    done
+
+    if (( elapsed >= max_wait )); then
+        echo "✗ VMaaS reposcan timeout after ${max_wait}s" >&2
+        exit 1
+    fi
+    echo "" >&2
+
+    # Step 4: Verify VMaaS Web API has new data
+    echo "Verifying VMaaS Web API data..." >&2
+
+    # Wait for DB changes to be reflected
+    echo "Waiting for database changes to be reflected (30s)..." >&2
+    sleep 30
+
+    vmaas_data=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        # Check CVE count
+        cve_response=\$(curl -s http://localhost:8080/api/v3/cves)
+
+        if ! echo \"\${cve_response}\" | grep -q '\"cve_list\"'; then
+            echo 'NO_CVE_DATA'
+            exit 0
+        fi
+
+        # Try to get approximate count from response
+        # This is a rough estimate based on response structure
+        cve_sample=\$(echo \"\${cve_response}\" | head -c 10000)
+        if echo \"\${cve_sample}\" | grep -q 'CVE-'; then
+            echo 'CVE_DATA_PRESENT'
+        else
+            echo 'NO_CVE_DATA'
+        fi
+
+        # Check repos
+        repo_response=\$(curl -s http://localhost:8080/api/v3/repos)
+        if echo \"\${repo_response}\" | grep -q '\"repository_list\"'; then
+            echo 'REPO_DATA_PRESENT'
+        else
+            echo 'NO_REPO_DATA'
+        fi
+    ")
+
+    if echo "${vmaas_data}" | grep -q "CVE_DATA_PRESENT"; then
+        echo "✓ CVE data is available in VMaaS Web API" >&2
+    else
+        echo "✗ CVE data is not available in VMaaS Web API" >&2
+        echo "VMaaS may need more time to process data" >&2
+        exit 1
+    fi
+
+    if echo "${vmaas_data}" | grep -q "REPO_DATA_PRESENT"; then
+        echo "✓ Repository data is available in VMaaS Web API" >&2
+    else
+        echo "✗ Repository data is not available in VMaaS Web API" >&2
+        echo "VMaaS may need more time to process data" >&2
+        exit 1
+    fi
+    echo "" >&2
+
+    # Step 5: Verify sync results from logs
+    echo "Verifying sync results..." >&2
+    sync_results=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        # Get logs since sync started
+        logs=\$(journalctl -u iop-service-vuln-vmaas-sync.service --since '@${sync_start_time}' --no-pager)
+
+        # Extract CVE and repository counts
+        cve_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ CVEs' | tail -1 | grep -o '[0-9]\\+')
+        repo_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ repositories' | tail -1 | grep -o '[0-9]\\+')
+
+        if [[ -n \"\${cve_count}\" ]] && [[ -n \"\${repo_count}\" ]]; then
+            echo \"CVE:\${cve_count}:REPO:\${repo_count}\"
+        else
+            echo 'NO_RESULTS'
+        fi
+    ")
+
+    if [[ "${sync_results}" == "NO_RESULTS" ]]; then
+        echo "⚠ Could not parse sync results from logs" >&2
+        echo "Sync may have completed but results are unclear" >&2
+    else
+        cve_count=$(echo "${sync_results}" | sed 's/.*CVE:\([0-9]*\).*/\1/')
+        repo_count=$(echo "${sync_results}" | sed 's/.*REPO:\([0-9]*\).*/\1/')
+
+        echo "✓ Sync results:" >&2
+        echo "  - CVEs synced: ${cve_count}" >&2
+        echo "  - Repositories synced: ${repo_count}" >&2
+
+        if [[ "${cve_count}" -lt 1000 ]]; then
+            echo "⚠ Warning: CVE count is low (${cve_count}). Expected >60,000" >&2
+        fi
+
+        if [[ "${repo_count}" -lt 5 ]]; then
+            echo "⚠ Warning: Repository count is low (${repo_count}). Expected >10" >&2
+        fi
+    fi
+
+    echo "" >&2
+    echo "=== Phase 4 Complete ===" >&2
+    echo "Vulnerability data sync completed successfully" >&2
+    echo "" >&2
+fi  # End of Phase 4 (setup mode only)
 
 echo "" >&2
 
@@ -534,10 +796,22 @@ for host in ${INSIGHTS_INSTALL_HOSTS}; do
     echo "" >&2
 done
 
-echo "=== Setup Complete ===" >&2
+if [[ "${MODE}" == "setup" ]]; then
+    echo "=== Setup Complete ===" >&2
+else
+    echo "=== Hosts Setup Complete ===" >&2
+fi
 echo "" >&2
-echo "Next steps:" >&2
-echo "1. Wait 5-10 minutes for vulnerability data processing" >&2
-echo "2. Test vulnerability reporting:" >&2
-echo "   python3 satellite_vulnerability.py --top 10" >&2
-echo "" >&2
+
+if [[ "${MODE}" == "setup" ]]; then
+    echo "Next steps:" >&2
+    echo "1. Wait 5-10 minutes for vulnerability data processing" >&2
+    echo "2. Test vulnerability reporting:" >&2
+    echo "   python3 satellite_vulnerability.py --top 10" >&2
+    echo "" >&2
+    echo "Known issues:" >&2
+    echo "- PostgreSQL 'stack depth limit exceeded' may occur during reposcan" >&2
+    echo "  of RHEL 8 repositories. This does not affect the final sync results." >&2
+    echo "- If you see this error, the reposcan will retry and eventually succeed." >&2
+    echo "" >&2
+fi
