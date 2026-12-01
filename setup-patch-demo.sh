@@ -119,6 +119,45 @@ hammer_json() {
     hammer_exec "--output json $1"
 }
 
+# JSON validation helpers
+is_valid_json_array() {
+    local json="$1"
+    # Check if input is valid JSON and is an array type
+    if ! echo "${json}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
+        return 1
+    fi
+    return 0
+}
+
+is_empty_json_array() {
+    local json="$1"
+    # Validate JSON first
+    if ! is_valid_json_array "${json}"; then
+        return 1  # Not a valid array, treat as error (not empty)
+    fi
+    # Check if array has zero elements
+    local count
+    count=$(echo "${json}" | jq '. | length' 2>/dev/null || echo "-1")
+    if [[ "${count}" == "0" ]]; then
+        return 0  # Empty array
+    fi
+    return 1  # Non-empty array
+}
+
+has_json_elements() {
+    local json="$1"
+    # Validate JSON and check if it has elements
+    if ! is_valid_json_array "${json}"; then
+        return 1  # Not a valid array
+    fi
+    local count
+    count=$(echo "${json}" | jq '. | length' 2>/dev/null || echo "0")
+    if [[ "${count}" -gt 0 ]]; then
+        return 0  # Has elements
+    fi
+    return 1  # Empty
+}
+
 echo "=== Satellite Patch Demo Environment Setup ===" >&2
 echo "" >&2
 
@@ -127,8 +166,14 @@ echo "=== Step 1: Precheck ===" >&2
 
 echo "Getting Organization ID..." >&2
 org_data=$(hammer_json "organization list --search 'name = \"${ORGANIZATION}\"'")
-if [[ "${org_data}" == "[]" ]]; then
-    echo "✗ Organization '${ORGANIZATION}' not found" >&2
+if ! has_json_elements "${org_data}"; then
+    echo "✗ Organization '${ORGANIZATION}' not found (invalid or empty JSON)" >&2
+    exit 1
+fi
+# Verify exact name match
+org_name=$(echo "${org_data}" | jq -r '.[0].Name // empty')
+if [[ "${org_name}" != "${ORGANIZATION}" ]]; then
+    echo "✗ Organization name mismatch: expected '${ORGANIZATION}', got '${org_name}'" >&2
     exit 1
 fi
 ORG_ID=$(echo "${org_data}" | jq -r '.[0].Id')
@@ -140,17 +185,27 @@ echo "✓ Organization '${ORGANIZATION}' (ID: ${ORG_ID})" >&2
 
 echo "Checking RHEL7-Patch-Demo existence..." >&2
 existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
-if [[ "${existing_cv}" != "[]" ]]; then
-    echo "✗ Content View '${DEMO_CV_NAME}' already exists" >&2
-    echo "  For new environment only. Delete manually if needed." >&2
-    exit 1
+if has_json_elements "${existing_cv}"; then
+    # Verify exact name match to avoid false positives from partial matches
+    cv_name=$(echo "${existing_cv}" | jq -r '.[0].Name // empty')
+    if [[ "${cv_name}" == "${DEMO_CV_NAME}" ]]; then
+        echo "✗ Content View '${DEMO_CV_NAME}' already exists" >&2
+        echo "  For new environment only. Delete manually if needed." >&2
+        exit 1
+    fi
 fi
 echo "✓ ${DEMO_CV_NAME} does not exist (OK for new setup)" >&2
 
 echo "Checking source Content View: ${SOURCE_CV_NAME}..." >&2
 source_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${SOURCE_CV_NAME}\"'")
-if [[ "${source_cv}" == "[]" ]]; then
-    echo "✗ Source Content View '${SOURCE_CV_NAME}' not found" >&2
+if ! has_json_elements "${source_cv}"; then
+    echo "✗ Source Content View '${SOURCE_CV_NAME}' not found (invalid or empty JSON)" >&2
+    exit 1
+fi
+# Verify exact name match
+cv_name=$(echo "${source_cv}" | jq -r '.[0].Name // empty')
+if [[ "${cv_name}" != "${SOURCE_CV_NAME}" ]]; then
+    echo "✗ Content View name mismatch: expected '${SOURCE_CV_NAME}', got '${cv_name}'" >&2
     exit 1
 fi
 SOURCE_CV_ID=$(echo "${source_cv}" | jq -r '.[0]."Content View ID"')
@@ -163,8 +218,14 @@ echo "✓ Found ${SOURCE_CV_NAME} (ID: ${SOURCE_CV_ID})" >&2
 echo "Checking hosts..." >&2
 for host_fqdn in ${NODE1_FQDN} ${NODE2_FQDN}; do
     host_data=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${host_fqdn}'")
-    if [[ "${host_data}" == "[]" ]]; then
-        echo "✗ Host '${host_fqdn}' not found" >&2
+    if ! has_json_elements "${host_data}"; then
+        echo "✗ Host '${host_fqdn}' not found (invalid or empty JSON)" >&2
+        exit 1
+    fi
+    # Verify exact name match
+    found_name=$(echo "${host_data}" | jq -r '.[0].Name // empty')
+    if [[ "${found_name}" != "${host_fqdn}" ]]; then
+        echo "✗ Host name mismatch: expected '${host_fqdn}', got '${found_name}'" >&2
         exit 1
     fi
     echo "✓ Found ${host_fqdn}" >&2
@@ -237,8 +298,14 @@ if ${DRY_RUN}; then
     echo "Testing Lifecycle Environment queries..." >&2
     for env in "RHEL7_Dev" "RHEL7_QA" "RHEL7_Prod"; do
         env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --search 'name = \"${env}\"'" 2>&1 || echo "ERROR")
-        if [[ "${env_data}" == "ERROR" ]] || [[ "${env_data}" == "[]" ]]; then
-            echo "✗ Lifecycle Environment '${env}' not found" >&2
+        if [[ "${env_data}" == "ERROR" ]] || ! has_json_elements "${env_data}"; then
+            echo "✗ Lifecycle Environment '${env}' not found (command error or invalid/empty JSON)" >&2
+            exit 1
+        fi
+        # Verify exact name match
+        found_name=$(echo "${env_data}" | jq -r '.[0].Name // empty')
+        if [[ "${found_name}" != "${env}" ]]; then
+            echo "✗ Environment name mismatch: expected '${env}', got '${found_name}'" >&2
             exit 1
         fi
         env_id=$(echo "${env_data}" | jq -r '.[0].Id' 2>/dev/null || echo "null")
@@ -253,8 +320,14 @@ if ${DRY_RUN}; then
     echo "Testing Host queries..." >&2
     for host_fqdn in ${NODE1_FQDN} ${NODE2_FQDN}; do
         host_data=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${host_fqdn}'" 2>&1 || echo "ERROR")
-        if [[ "${host_data}" == "ERROR" ]] || [[ "${host_data}" == "[]" ]]; then
-            echo "✗ Host '${host_fqdn}' not found" >&2
+        if [[ "${host_data}" == "ERROR" ]] || ! has_json_elements "${host_data}"; then
+            echo "✗ Host '${host_fqdn}' not found (command error or invalid/empty JSON)" >&2
+            exit 1
+        fi
+        # Verify exact name match
+        found_name=$(echo "${host_data}" | jq -r '.[0].Name // empty')
+        if [[ "${found_name}" != "${host_fqdn}" ]]; then
+            echo "✗ Host name mismatch: expected '${host_fqdn}', got '${found_name}'" >&2
             exit 1
         fi
         host_id=$(echo "${host_data}" | jq -r '.[0].Id' 2>/dev/null || echo "null")
@@ -411,8 +484,14 @@ echo "=== Step 7: Promote pre-patch to Dev, QA, Prod ===" >&2
 for env in "RHEL7_Dev" "RHEL7_QA" "RHEL7_Prod"; do
     echo "Promoting to ${env}..." >&2
     env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --search 'name = \"${env}\"'")
-    if [[ "${env_data}" == "[]" ]]; then
-        echo "✗ Lifecycle Environment '${env}' not found" >&2
+    if ! has_json_elements "${env_data}"; then
+        echo "✗ Lifecycle Environment '${env}' not found (invalid or empty JSON)" >&2
+        exit 1
+    fi
+    # Verify exact name match
+    found_name=$(echo "${env_data}" | jq -r '.[0].Name // empty')
+    if [[ "${found_name}" != "${env}" ]]; then
+        echo "✗ Environment name mismatch: expected '${env}', got '${found_name}'" >&2
         exit 1
     fi
     env_id=$(echo "${env_data}" | jq -r '.[0].Id')
@@ -558,8 +637,8 @@ for host in ${NODE1_FQDN} ${NODE2_FQDN}; do
     fi
 
     # Verify RHSA is applicable
-    if [[ "${applicable}" == "[]" ]]; then
-        echo "✗ ${host}: ${TARGET_RHSA} not Applicable" >&2
+    if is_empty_json_array "${applicable}"; then
+        echo "✗ ${host}: ${TARGET_RHSA} not Applicable (empty array)" >&2
         exit 1
     fi
 
@@ -571,7 +650,7 @@ for host in ${NODE1_FQDN} ${NODE2_FQDN}; do
     fi
 
     # Verify RHSA is NOT installable
-    if [[ "${installable}" != "[]" ]]; then
+    if ! is_empty_json_array "${installable}"; then
         echo "✗ ${host}: ${TARGET_RHSA} is Installable (should not be)" >&2
         exit 1
     fi
