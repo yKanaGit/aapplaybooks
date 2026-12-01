@@ -54,7 +54,7 @@ done
 
 PHASE_NAMES=(
     'Prepare Mac and Python virtual environment'
-    'Configure SSH access with bootstrap-ssh.sh'
+    'Configure Bastion SSH and check SSH and sudo on internal hosts'
     'Set up Lightspeed and Insights Client'
     'Set up the Satellite Content View'
     'Restore and configure AAP resources'
@@ -122,8 +122,13 @@ read_secret() {
 }
 
 bastion_ssh() {
-    ssh -p "${BASTION_PORT}" -o BatchMode=yes -o ConnectTimeout=10 \
-        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ControlPath=none \
+    local tty_options=()
+    if [[ "${1:-}" == -T || "${1:-}" == -tt ]]; then
+        tty_options=("$1")
+        shift
+    fi
+    ssh ${tty_options[@]+"${tty_options[@]}"} -p "${BASTION_PORT}" -o BatchMode=yes -o ConnectTimeout=10 \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o CheckHostIP=no -o ControlPath=none \
         "${BASTION_USER}@${BASTION_HOST}" "$@"
 }
 
@@ -196,11 +201,45 @@ phase0() {
     "${VENV}/bin/python" -m pip install -r "${SCRIPT_DIR}/requirements.txt" 'ansible-core>=2.16'
 }
 
+check_internal_ssh() {
+    local user="$1" host="$2" target output strict_command
+    local options='-T -o ConnectTimeout=10 -o UpdateHostKeys=no -o ControlPath=none -o CheckHostIP=no -o VerifyHostKeyDNS=no'
+    local root_check='test "$(id -u)" = 0'
+    [[ "${user}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ && "${host}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] ||
+        fail 'Invalid internal SSH user or hostname in the saved connection settings.'
+    target="${user}@${host}"
+    strict_command="LC_ALL=C ssh ${options} -o BatchMode=yes -o StrictHostKeyChecking=yes ${target} 'sudo -n bash -s'"
+
+    printf 'Checking SSH and passwordless sudo from the Bastion to %s\n' "${target}" >&2
+    if output=$(bastion_ssh -T "${strict_command}" <<< "${root_check}" 2>&1); then
+        return 0
+    fi
+    printf '%s\n' "${output}" >&2
+    if ! grep -Eq '^No [^ ]+ host key is known for .+ and you have requested strict checking\.$' <<< "${output}"; then
+        fail "SSH or passwordless sudo failed on ${host}. Check the preceding diagnostic."
+    fi
+
+    [[ -t 0 ]] || fail "Verify the host key for ${host} in an interactive terminal and rerun Phase 1."
+    printf 'Compare the host key fingerprint for %s with a trusted source before confirming.\n' "${host}" >&2
+    # OpenSSH on the Bastion reads its confirmation from the allocated terminal.
+    bastion_ssh -tt "LC_ALL=C ssh ${options} -o BatchMode=no -o StrictHostKeyChecking=ask \
+        -o PreferredAuthentications=publickey -o NumberOfPasswordPrompts=0 ${target} true" ||
+        fail "Initial SSH connection to ${host} failed."
+    bastion_ssh -T "${strict_command}" <<< "${root_check}" ||
+        fail "SSH or passwordless sudo failed on ${host} after host key confirmation."
+}
+
 phase1() {
+    local host hosts
     DEMO_SSH_PASSWORD="${BASTION_PASSWORD}" "${SCRIPT_DIR}/bootstrap-ssh.sh" \
         -i "${SSH_KEY_PATH}" -p "${BASTION_PORT}" "${BASTION_USER}@${BASTION_HOST}"
     BASTION_PASSWORD=
     bastion_ssh true </dev/null
+    check_internal_ssh "${SATELLITE_USER}" "${SATELLITE_HOST}"
+    IFS=' ' read -r -a hosts <<< "${INSIGHTS_INSTALL_HOSTS}"
+    for host in "${hosts[@]}"; do
+        check_internal_ssh "${INSIGHTS_SSH_USER}" "${host}"
+    done
 }
 
 phase2() {

@@ -5,7 +5,8 @@
 ## SSH鍵認証と引用符
 
 - **確認済み。** 旧bootstrapでは公開鍵をリモートシェルへ渡すときの引用符処理に問題がありました。現行版は公開鍵をシェル用にエスケープし、登録後にBatchModeの接続で確認します。SatelliteのSSHは `ec2-user@satellite`、HTTPS APIは `admin` です。コミット `65cda51` と `44ff515` に修正があります。
-- **確認する候補。** Macで選んだ公開鍵に対応する秘密鍵がSSH設定やAgentから使えるか、Bastionのユーザー・ポート、ホスト鍵の信頼状態、Bastion側の `authorized_keys` と権限を確認します。Phase 2以降で失敗する場合は、Bastionから内部ホストへの認証と `sudo -n` も確認します。既知ホスト鍵の変更が表示された場合は、払い出し先と指紋を確認します。
+- **初回RHDP試験で確認済み。** Bastionの `known_hosts` にはnode1〜3の鍵があり、`satellite` の鍵が未登録だったため、Phase 2のprobeが厳格な検証で停止しました。旧版でPhase 1完了済みの環境は、修正版の `--from 1` を対話端末から実行します。
+- **確認する候補。** `No … host key is known` の場合、Phase 1で提示された指紋を信頼できるホストコンソールなどと照合します。例えばコンソール上でED25519鍵の指紋を確認するには `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` を使います。 `REMOTE HOST IDENTIFICATION HAS CHANGED` の場合は、払い出し先、名前解決、鍵更新の有無を管理者と確認し、既存の登録を変更する前に新しい指紋を照合します。SSH認証の失敗とsudo失敗は別に確認します。Macでは対応する秘密鍵とSSH Agent、Bastionでは内部ホストの公開鍵認証とパスワードなしのsudoを確認します。
 
 ## LightspeedのCVEメタデータとVMaaS
 

@@ -120,7 +120,7 @@ ssh_exec() {
 
     local read_only_options=
     if ${VERIFY_MODE} || [[ "${MODE}" == probe ]]; then
-        read_only_options='-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ControlPath=none'
+        read_only_options='-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o CheckHostIP=no -o ControlPath=none'
     fi
     ssh -p "${BASTION_PORT}" -o BatchMode=yes -o LogLevel=ERROR ${read_only_options} \
         "${BASTION_USER}@${BASTION_HOST}" bash -s <<EOF

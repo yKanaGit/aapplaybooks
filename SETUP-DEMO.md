@@ -1,13 +1,13 @@
 # RHDPデモのセットアップ
 
-標準手順はMacから `setup-demo.sh` を1回実行する方法です。このガイドはコミット `44ff515` の実装に対応しています。実RHDPでは個別手順での構築とデモを確認済みです。**統合スクリプトで新規RHDP環境をPhase 0から7まで通し構築する試験は未実施です。**
+標準手順はMacから `setup-demo.sh` を1回実行する方法です。実RHDPでは個別手順での構築とデモを確認済みです。統合スクリプトの初回実環境試験（`e44c7fc`）ではPhase 0・1が完了し、Phase 2でBastionのSatelliteホスト鍵が未登録のため停止しました。**内部SSH確認を追加した版はローカルで検証済みで、Phase 0〜7の実RHDPでの完走は未確認です。**
 
 ## 1. 前提条件
 
 - 新規RHDP環境にSatellite 6.18.3、AAP 2.4〜2.6、RHEL 9のBastionがあること。Bastionの外部接続先は `ansible-1.<RHDP_DOMAIN>`、Satellite APIは `https://satellite.<RHDP_DOMAIN>` です。
 - Satelliteに `Default Organization`、`Default Location`、ソースContent View `RHEL7`、`RHEL7_Dev`、`RHEL7_QA`、`RHEL7_Prod` があること。
 - AAPに `Default` Organization、node1とnode2を含む `Workshop Inventory`、`Workshop Credential`、`Default execution environment` があること。AAPからGitHubのプロジェクトを同期できること。
-- Bastionから `satellite`、`node1`、`node2`、`node3` に `ec2-user` でSSH接続できること。Bastionで各ホストの鍵を信頼済みで、接続先ではパスワードなしのsudoが使えること。
+- Bastionから `satellite`、`node1`、`node2`、`node3` に `ec2-user` で公開鍵認証でき、接続先でパスワードなしのsudoが使えること。未登録のホスト鍵がある場合は、初回確認用に対話端末と指紋を照合できる情報を用意します。
 - MacにBash、Python 3.10以降、Git、OpenSSH、OpenSSL、jq、curl、SSH公開鍵があること。対応する秘密鍵はOpenSSHの既定設定かSSH Agentで使えるようにします。
 
 | 接続・設定 | 既定値 |
@@ -39,10 +39,12 @@ cd aapplaybooks
 
 RHDPドメインには `ansible-1.` を除いた部分を入力します。既定SSH公開鍵は `~/.ssh/id_rsa.pub` です。Bastionの初回接続でホスト鍵確認が表示された場合は、払い出し環境の接続先を確認して承認します。
 
+Phase 1では、BastionからSatelliteと3台のnodeのホスト鍵、公開鍵認証、`sudo -n bash -s` でrootとして実行できることを確認します。鍵が未登録のホストだけ、OpenSSHの初回確認が表示されます。払い出し情報や信頼できるホストコンソールで得た同じ鍵種の指紋と照合し、一致した場合に承認します。既知の鍵が変わっていた場合はそのPhaseで停止します。
+
 | Phase | 処理 |
 | --- | --- |
 | 0 | Macのコマンド確認、環境別Python仮想環境と依存パッケージの準備 |
-| 1 | `bootstrap-ssh.sh` でBastionの公開鍵認証を設定・確認 |
+| 1 | Bastionの公開鍵認証を設定し、Satelliteと3台のnodeへのSSH・sudoを確認 |
 | 2 | `setup-lightspeed-simple.sh` でLightspeedの同期、Insights Clientの導入と登録を実施・検証 |
 | 3 | `setup-patch-demo.sh` でContent Viewを用意し、QA／Prodの旧版、Devの更新版、ホスト割り当てとErrataを確認 |
 | 4 | `restore-demo.sh` → `setup-vulnerability-report.py` → `setup-eda-patch-workflow.py` → `setup-content-view-promote.py` → `setup-patch-demo-reset.py` の順にAAPリソースを構築 |
@@ -66,6 +68,7 @@ RHDPドメインには `ansible-1.` を除いた部分を入力します。既�
 - `--verify` は対象環境の保存済み認証情報を使い、Phase 7を読み取り専用で実行します。構築直後またはデモ2のリセット後のベースラインが前提です。QAへ昇格したまま、またはnode1が更新済みの状態では検証に失敗します。
 - 通常実行は同じドメインの直前に成功したPhaseの次から再開します。Phase 7まで完了済みの場合は再検証します。エラーのPhaseと出力を確認し、原因を直して同じドメインを指定します。
 - `--from N` は同じ環境で先行Phaseが完了済みの場合に、Phase 0〜7のいずれかから再実行します。指定Phase以降の既存の完了記録は更新されます。例えばPhase 4で止まった場合は `--from 4` を使用します。
+- 旧版でPhase 1まで完了済みで、Phase 2が内部ホスト鍵の未登録で止まった場合は、対話端末で `./setup-demo.sh --domain example.sandbox.test --from 1` を実行します。
 - 既存のデモContent Viewは読み取り専用で確認されます。中途半端な状態でPhase 3が止まる場合はSatellite GUIで版、割り当て、Errataを確認し、ベースラインを整えてから再開します。AAPの既存構成とPhase 4で競合した場合は、該当リソースとSCM同期状態をAAP GUIで確認します。
 - 強制終了でロックが残った場合は、同じドメインのセットアップが実行中でないことを確認してから、対象の空の `lock` ディレクトリを `rmdir` で取り除きます。
 

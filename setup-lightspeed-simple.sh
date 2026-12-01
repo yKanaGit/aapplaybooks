@@ -119,7 +119,7 @@ ssh_exec() {
     local command="$3"
     local read_only_options=
     if [[ "${MODE}" == verify ]]; then
-        read_only_options='-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ControlPath=none'
+        read_only_options='-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o CheckHostIP=no -o ControlPath=none'
     fi
 
     ssh -p "${BASTION_PORT}" \

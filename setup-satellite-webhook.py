@@ -561,7 +561,9 @@ def get_ansible1_ip(config_file: str, satellite_host: str, *, read_only: bool = 
         f"ip -4 route get $(getent ahostsv4 {satellite_host} | awk 'NR==1 {{print $1}}') 2>/dev/null | grep -oP 'src \\K[\\d.]+'"
     ]
     if read_only:
-        ssh_command[1:1] = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ControlPath=none"]
+        ssh_command[1:1] = [
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "CheckHostIP=no", "-o", "ControlPath=none",
+        ]
 
     try:
         result = subprocess.run(ssh_command, capture_output=True, text=True, timeout=30)

@@ -5,7 +5,9 @@ import io
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -17,6 +19,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SatelliteVerifyTests(unittest.TestCase):
+    def test_verify_ssh_disables_known_hosts_updates(self):
+        module = runpy.run_path(str(ROOT / "setup-satellite-webhook.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "lightspeed.env"
+            config.write_text("BASTION_USER=student\nBASTION_HOST=ansible-1.example.test\n")
+            completed = subprocess.CompletedProcess([], 0, stdout="192.0.2.19\n", stderr="")
+            with patch.object(subprocess, "run", return_value=completed) as ssh, redirect_stdout(io.StringIO()):
+                self.assertEqual(module["get_ansible1_ip"](str(config), "satellite", read_only=True), "192.0.2.19")
+        args = ssh.call_args.args[0]
+        for option in ("StrictHostKeyChecking=yes", "UpdateHostKeys=no", "CheckHostIP=no"):
+            self.assertIn(option, args)
+
     def test_verify_checks_webhook_headers_and_uses_only_get_requests(self):
         script = ROOT / "setup-satellite-webhook.py"
         module = runpy.run_path(str(script))

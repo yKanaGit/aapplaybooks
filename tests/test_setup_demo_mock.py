@@ -2,11 +2,13 @@
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import unittest
 
 
@@ -24,6 +26,7 @@ AAP_SCRIPTS = [
     "setup-content-view-promote.py",
     "setup-patch-demo-reset.py",
 ]
+INTERNAL_HOSTS = ("satellite", "node1", "node2", "node3")
 
 
 def require(condition, message):
@@ -77,6 +80,42 @@ def check_aap():
     require(os.environ.get("AAP_TOKEN") == AAP_TOKEN, "AAP OAuth token round trip")
 
 
+def mock_internal_ssh(outer_args, command, home):
+    args = shlex.split(command)
+    require(args[:2] == ["LC_ALL=C", "ssh"], "consistent OpenSSH diagnostics locale")
+    for option in ("CheckHostIP=no", "UpdateHostKeys=no", "ControlPath=none", "VerifyHostKeyDNS=no"):
+        require(option in args, f"non-mutating SSH option {option}")
+    user, host = args[-2].split("@")
+    require(user == "ec2-user" and host in INTERNAL_HOSTS, "Bastion hops target internal SSH users and hosts")
+    known_hosts = home / ".ssh/known_hosts"
+    existing = known_hosts.read_text()
+    registered = any(line.split()[0] == host for line in existing.splitlines())
+    if "StrictHostKeyChecking=yes" in args:
+        mock_event(f"internal:check:{host}")
+        require("BatchMode=yes" in args and "-T" in outer_args, "strict SSH is non-interactive")
+        require(args[-1] == "sudo -n bash -s", "the same sudo command used during setup")
+        require(sys.stdin.read().strip() == 'test "$(id -u)" = 0', "verify sudo executes as root")
+        if os.environ.get("MOCK_CHANGED_HOST") == host:
+            sys.exit("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.")
+        if not registered:
+            sys.exit(f"No ED25519 host key is known for {host} and you have requested strict checking.\n"
+                     "Host key verification failed.")
+        if os.environ.get("MOCK_SUDO_DENIED") == host:
+            sys.exit("sudo: a password is required")
+    else:
+        mock_event(f"internal:confirm:{host}")
+        require("StrictHostKeyChecking=ask" in args and "BatchMode=no" in args and "-tt" in outer_args,
+                "use an interactive OpenSSH host key prompt")
+        require(not registered, "only unregistered keys can be confirmed")
+        require("PreferredAuthentications=publickey" in args and "NumberOfPasswordPrompts=0" in args,
+                "no password prompt for the nested SSH session")
+        require(args[-1] == "true", "the confirmation connection runs no privileged command")
+        if sys.stdin.readline().strip() != "yes":
+            sys.exit("Host key verification failed.")
+        with known_hosts.open("a") as output:
+            output.write(f"{host} ssh-ed25519 fixture-confirmed-key\n")
+
+
 def mock_ssh(args):
     require(len(args) > 1, "SSH arguments")
     host, command = (args[-3], "bash -s") if args[-2:] == ["bash", "-s"] else args[-2:]
@@ -85,7 +124,8 @@ def mock_ssh(args):
     home = Path(os.environ["MOCK_REMOTE"]) / domain
     if os.environ.get("MOCK_COMPONENT") == "patch-verify":
         remote = sys.stdin.read()
-        require("StrictHostKeyChecking=yes" in remote and "UpdateHostKeys=no" in remote, "nested SSH is read-only")
+        for option in ("StrictHostKeyChecking=yes", "UpdateHostKeys=no", "CheckHostIP=no"):
+            require(option in remote and option in args, f"read-only SSH option {option}")
         if "organization list" in remote:
             print('[{"Name":"Default Organization","Id":12}]')
         elif "content-view list" in remote:
@@ -107,8 +147,11 @@ def mock_ssh(args):
         if os.environ.get("MOCK_SSH_PASSWORD") == "1" and not (home / "key-installed").exists():
             sys.exit(255)
         return
-    require("StrictHostKeyChecking=yes" in args and "UpdateHostKeys=no" in args, "read-only SSH options")
-    if command.startswith("getent ahostsv4 satellite"):
+    for option in ("StrictHostKeyChecking=yes", "UpdateHostKeys=no", "CheckHostIP=no"):
+        require(option in args, f"read-only Bastion SSH option {option}")
+    if command.startswith("LC_ALL=C ssh "):
+        mock_internal_ssh(args, command, home)
+    elif command.startswith("getent ahostsv4 satellite"):
         mock_event("ssh:satellite-address")
         print("192.0.2.17")
     elif "cmp -s" in command or "mv -fT" in command:
@@ -237,7 +280,11 @@ class MasterScriptTests(unittest.TestCase):
         self.repo.mkdir()
         self.remote = self.base / "bastion"
         for domain in (DOMAIN, OTHER):
-            (self.remote / domain).mkdir(parents=True)
+            directory = self.remote / domain / ".ssh"
+            directory.mkdir(parents=True)
+            (directory / "known_hosts").write_text(
+                "".join(f"{host} ecdsa-sha2-nistp256 fixture-key-{host}\n" for host in INTERNAL_HOSTS)
+            )
         self.bin = self.base / "bin"
         self.bin.mkdir()
         self.trace = self.base / "trace"
@@ -267,16 +314,31 @@ class MasterScriptTests(unittest.TestCase):
             "MOCK_TRACE": str(self.trace), "MOCK_DOMAIN": domain,
         }
 
-    def run_master(self, *args, domain=DOMAIN, fresh=False, ssh_password=False, **extra):
+    def run_master(self, *args, domain=DOMAIN, fresh=False, ssh_password=False, confirmation=None, **extra):
         lines = ["", "", str(self.key), PASSWORD, AAP_TOKEN, SLACK_URL, "registry-fixture", REGISTRY_PASSWORD]
         if ssh_password:
             lines.append(SSH_PASSWORD)
             extra["MOCK_SSH_PASSWORD"] = "1"
-        result = subprocess.run(
-            [str(self.repo / "setup-demo.sh"), "--domain", domain, *args],
-            input="\n".join(lines) + "\n" if fresh else "\n",
-            text=True, capture_output=True, cwd=self.base, env=self.env(domain, **extra), timeout=45,
-        )
+        command = [str(self.repo / "setup-demo.sh"), "--domain", domain, *args]
+        inputs = "\n".join(lines) + "\n" if fresh else "\n"
+        options = dict(text=True, cwd=self.base, env=self.env(domain, **extra))
+        if confirmation is None:
+            result = subprocess.run(command, input=inputs, capture_output=True, timeout=45, **options)
+        else:
+            master, slave = os.openpty()
+            with os.fdopen(master, "wb", buffering=0) as writer, os.fdopen(slave, "rb") as terminal:
+                terminal_settings = termios.tcgetattr(terminal)
+                terminal_settings[3] &= ~termios.ECHO
+                termios.tcsetattr(terminal, termios.TCSANOW, terminal_settings)
+                with subprocess.Popen(command, stdin=terminal, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      **options) as process:
+                    writer.write((inputs + confirmation + "\n").encode())
+                    try:
+                        stdout, stderr = process.communicate(timeout=45)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        raise
+                    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         for secret in (PASSWORD, REGISTRY_PASSWORD, SSH_PASSWORD, AAP_TOKEN, SLACK_URL, "a" * 64, "b" * 64):
             self.assertNotIn(secret, result.stdout + result.stderr)
         return result
@@ -286,6 +348,16 @@ class MasterScriptTests(unittest.TestCase):
 
     def state(self, domain=DOMAIN):
         return self.repo / ".demo-local/rhdp" / domain
+
+    def known_hosts(self):
+        return self.remote / DOMAIN / ".ssh/known_hosts"
+
+    def forget_satellite_key(self):
+        known = self.known_hosts()
+        remaining = "".join(line for line in known.read_text().splitlines(keepends=True)
+                            if not line.startswith("satellite "))
+        known.write_text(remaining)
+        return remaining
 
     def assert_progress(self, phase, domain=DOMAIN):
         self.assertEqual((self.state(domain) / "phase").read_text().strip(), str(phase))
@@ -304,10 +376,12 @@ class MasterScriptTests(unittest.TestCase):
         return snapshot
 
     def test_full_setup_runs_phases_in_order_and_records_each_once(self):
+        known = self.known_hosts().read_bytes()
         result = self.run_master(fresh=True)
         self.assert_ok(result)
         self.assertEqual(self.events(), [
-            "openssl", "ssh:connect", "venv", "pip", "record:0", "bootstrap", "ssh:connect", "record:1",
+            "openssl", "ssh:connect", "venv", "pip", "record:0", "bootstrap", "ssh:connect",
+            *(f"internal:check:{host}" for host in INTERNAL_HOSTS), "record:1",
             "patch:probe", "lightspeed:precheck", "lightspeed:setup", "lightspeed:verify", "record:2",
             "patch:probe", "patch:setup", "satellite:--verify-baseline", "record:3",
             "restore:--non-interactive", "satellite:--lookup", "ssh:satellite-address", *AAP_SCRIPTS, "record:4",
@@ -317,6 +391,7 @@ class MasterScriptTests(unittest.TestCase):
             "ssh:connect", "lightspeed:verify", "patch:verify", "satellite:--verify-baseline",
             "restore:--verify-demo", "satellite:--verify", "eda:credentials:read", "eda:check", "record:7",
         ])
+        self.assertEqual(self.known_hosts().read_bytes(), known)
         self.assert_progress(7)
         for path in [self.state() / "credentials.env", self.state() / "lightspeed.env",
                      self.remote / DOMAIN / "eda-demo/credentials.env"]:
@@ -420,6 +495,57 @@ class MasterScriptTests(unittest.TestCase):
     def test_first_use_bastion_password_is_passed_only_to_bootstrap(self):
         self.assert_ok(self.run_master(fresh=True, ssh_password=True))
         self.assertNotIn("BASTION_PASSWORD", (self.state() / "credentials.env").read_text())
+
+    def test_resume_phase1_confirms_missing_satellite_key_and_preserves_other_keys(self):
+        self.assertNotEqual(self.run_master(fresh=True, MOCK_FAIL="patch:probe").returncode, 0)
+        self.assert_progress(1)
+        remaining = self.forget_satellite_key()
+        self.trace.unlink()
+
+        self.assert_ok(self.run_master("--from", "1", confirmation="yes"))
+        self.assertEqual(self.events()[:11], [
+            "ssh:connect", "record:0", "bootstrap", "ssh:connect",
+            "internal:check:satellite", "internal:confirm:satellite", "internal:check:satellite",
+            "internal:check:node1", "internal:check:node2", "internal:check:node3", "record:1",
+        ])
+        self.assertEqual(self.events()[11], "patch:probe")
+        self.assertEqual(self.known_hosts().read_text(), remaining + "satellite ssh-ed25519 fixture-confirmed-key\n")
+        self.assert_progress(7)
+
+    def test_unknown_key_without_a_terminal_never_runs_the_confirmation(self):
+        remaining = self.forget_satellite_key()
+        result = self.run_master(fresh=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("interactive terminal", result.stderr)
+        self.assertEqual(self.events()[-1], "internal:check:satellite")
+        self.assertEqual(self.known_hosts().read_text(), remaining)
+        self.assert_progress(0)
+
+    def test_rejecting_an_unknown_key_stops_phase1_without_recording_it(self):
+        remaining = self.forget_satellite_key()
+        result = self.run_master(fresh=True, confirmation="no")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.events()[-1], "internal:confirm:satellite")
+        self.assertEqual(self.known_hosts().read_text(), remaining)
+        self.assert_progress(0)
+
+    def test_changed_key_stops_phase1_with_no_confirmation_or_replacement(self):
+        known = self.known_hosts().read_bytes()
+        result = self.run_master(fresh=True, MOCK_CHANGED_HOST="node1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REMOTE HOST IDENTIFICATION HAS CHANGED", result.stderr)
+        self.assertEqual(self.events()[-1], "internal:check:node1")
+        self.assertEqual(self.known_hosts().read_bytes(), known)
+        self.assert_progress(0)
+
+    def test_passwordless_sudo_is_required_on_every_internal_host(self):
+        known = self.known_hosts().read_bytes()
+        result = self.run_master(fresh=True, MOCK_SUDO_DENIED="node3")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sudo: a password is required", result.stderr)
+        self.assertEqual(self.events()[-1], "internal:check:node3")
+        self.assertEqual(self.known_hosts().read_bytes(), known)
+        self.assert_progress(0)
 
     def test_retry_start_after_phase6_failure_keeps_credentials(self):
         self.assertNotEqual(self.run_master(fresh=True, MOCK_FAIL="eda:start").returncode, 0)
