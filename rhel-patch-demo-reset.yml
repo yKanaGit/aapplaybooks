@@ -106,52 +106,65 @@
       no_log: true
       run_once: true
 
-    - name: Find Content View Versions in Dev and Prod environments
+    - name: Find Content View Versions in Dev environment
       ansible.builtin.set_fact:
-        _dev_cvv: "{{ all_cvv_response.json.results | selectattr('environments', 'defined') | selectattr('environments', 'select', 'match', '.*' + dev_environment + '.*') | list | first | default(none) }}"
-        _prod_cvv: "{{ all_cvv_response.json.results | selectattr('environments', 'defined') | selectattr('environments', 'select', 'match', '.*' + prod_environment + '.*') | list | first | default(none) }}"
+        _dev_cvv_candidates: "{{ _dev_cvv_candidates | default([]) + [item] }}"
+      when: dev_environment in (item.environments | default([]) | map(attribute='name') | list)
+      loop: "{{ all_cvv_response.json.results }}"
+      loop_control:
+        label: "Version {{ item.version }}"
       run_once: true
 
-    - name: Validate Content View Versions found in Dev and Prod
+    - name: Find Content View Versions in Prod environment
+      ansible.builtin.set_fact:
+        _prod_cvv_candidates: "{{ _prod_cvv_candidates | default([]) + [item] }}"
+      when: prod_environment in (item.environments | default([]) | map(attribute='name') | list)
+      loop: "{{ all_cvv_response.json.results }}"
+      loop_control:
+        label: "Version {{ item.version }}"
+      run_once: true
+
+    - name: Validate exactly one Content View Version found in each environment
       ansible.builtin.assert:
         that:
-          - _dev_cvv is not none
-          - _dev_cvv.version is defined
-          - _prod_cvv is not none
-          - _prod_cvv.version is defined
-          - _dev_cvv.version != _prod_cvv.version
+          - _dev_cvv_candidates is defined
+          - _dev_cvv_candidates | length == 1
+          - _prod_cvv_candidates is defined
+          - _prod_cvv_candidates | length == 1
+          - _dev_cvv_candidates[0].version != _prod_cvv_candidates[0].version
         fail_msg: |-
           Content View Version validation failed:
-          Dev version: {{ _dev_cvv.version | default('NOT FOUND') }}
-          Prod version: {{ _prod_cvv.version | default('NOT FOUND') }}
+          Dev ({{ dev_environment }}): {{ _dev_cvv_candidates | default([]) | length }} versions found
+          Prod ({{ prod_environment }}): {{ _prod_cvv_candidates | default([]) | length }} versions found
+
+          {% if (_dev_cvv_candidates | default([]) | length) == 1 and (_prod_cvv_candidates | default([]) | length) == 1 %}
+          Dev version: {{ _dev_cvv_candidates[0].version }}
+          Prod version: {{ _prod_cvv_candidates[0].version }}
 
           Requirements:
           - Dev and Prod must have different versions
-          - Both versions must exist
+          - Current versions are the same - cannot reset
+          {% else %}
+          Requirements:
+          - Exactly one version must exist in Dev
+          - Exactly one version must exist in Prod
+          - Both versions must be different
+          {% endif %}
       run_once: true
 
     - name: Extract reset version from Prod environment
       ansible.builtin.set_fact:
-        reset_version: "{{ _prod_cvv.version }}"
-        expected_dev_version: "{{ _dev_cvv.version }}"
-        expected_prod_version: "{{ _prod_cvv.version }}"
+        _dev_cvv: "{{ _dev_cvv_candidates[0] }}"
+        _prod_cvv: "{{ _prod_cvv_candidates[0] }}"
+        reset_version: "{{ _prod_cvv_candidates[0].version }}"
+        expected_dev_version: "{{ _dev_cvv_candidates[0].version }}"
+        expected_prod_version: "{{ _prod_cvv_candidates[0].version }}"
       run_once: true
 
-    - name: Validate reset version matches expected value
-      ansible.builtin.assert:
-        that:
-          - reset_version == expected_prod_version
-        fail_msg: |-
-          Content View Version validation failed:
-          Expected: 3.0
-          Found: {{ cvv_response.json.results | default([]) | length }} results
-          Version: {{ cvv_response.json.results[0].version | default('N/A') }}
-      run_once: true
-
-    - name: Extract Content View Version information
+    - name: Extract Content View Version information for reset
       ansible.builtin.set_fact:
-        _cvv_id: "{{ cvv_response.json.results[0].id }}"
-        _cvv_environments: "{{ cvv_response.json.results[0].environments }}"
+        _cvv_id: "{{ _prod_cvv.id }}"
+        _cvv_environments: "{{ _prod_cvv.environments }}"
       run_once: true
 
     - name: Check current environment status
@@ -161,13 +174,90 @@
         _prod_has_v3: "{{ prod_environment in (_cvv_environments | map(attribute='name') | list) }}"
       run_once: true
 
-    - name: Display current Content View Version 3.0 status
+    - name: Display current Content View Version status
       ansible.builtin.debug:
         msg: |-
-          Content View Version {{ reset_version }} current status:
+          Content View Version {{ reset_version }} (Prod) current status:
           - Dev ({{ dev_environment }}): {{ 'YES' if _dev_has_v3 else 'NO' }}
           - QA ({{ target_lifecycle_environment }}): {{ 'YES' if _qa_has_v3 else 'NO' }}
           - Prod ({{ prod_environment }}): {{ 'YES' if _prod_has_v3 else 'NO' }}
+
+          Content View Version {{ expected_dev_version }} (Dev) current status:
+          Will be verified for RHSA inclusion
+      run_once: true
+
+    - name: Get Dev Content View Version Errata
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _dev_cvv.id }}/errata?per_page=1000"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: dev_errata_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+      run_once: true
+
+    - name: Get Prod Content View Version Errata
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _prod_cvv.id }}/errata?per_page=1000"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: prod_errata_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+      run_once: true
+
+    - name: Check RHSA presence in Dev and Prod
+      ansible.builtin.set_fact:
+        _dev_rhsa_included: "{{ dev_errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
+        _prod_rhsa_included: "{{ prod_errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
+      run_once: true
+
+    - name: Validate RHSA is in Dev but not in Prod
+      ansible.builtin.assert:
+        that:
+          - _dev_rhsa_included | bool
+          - not (_prod_rhsa_included | bool)
+        fail_msg: |-
+          RHSA validation failed:
+          RHSA: {{ target_rhsa }}
+          Dev version {{ expected_dev_version }}: {% if _dev_rhsa_included %}INCLUDED ✓{% else %}NOT FOUND ✗{% endif %}
+          Prod version {{ reset_version }}: {% if _prod_rhsa_included %}INCLUDED ✗{% else %}EXCLUDED ✓{% endif %}
+
+          Requirements for reset:
+          - Dev must include {{ target_rhsa }} (patch applied version)
+          - Prod must exclude {{ target_rhsa }} (pre-patch version)
+
+          {% if not (_dev_rhsa_included | bool) %}
+          Dev version does not include the required RHSA.
+          Run setup-patch-demo.sh to create the correct Content View configuration.
+          {% endif %}
+
+          {% if _prod_rhsa_included | bool %}
+          Prod version already includes the RHSA.
+          Cannot reset to a version that already has the patch.
+          Verify the demo environment setup.
+          {% endif %}
+      run_once: true
+
+    - name: Display RHSA verification result
+      ansible.builtin.debug:
+        msg: |-
+          ✅ RHSA validation passed:
+          - Dev version {{ expected_dev_version }}: includes {{ target_rhsa }}
+          - Prod version {{ reset_version }}: excludes {{ target_rhsa }}
+          Reset will promote Prod version (without RHSA) to QA
       run_once: true
 
     - name: Get Lifecycle Environment QA information

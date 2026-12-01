@@ -127,29 +127,71 @@
 
     - name: Find Content View Version in source environment
       ansible.builtin.set_fact:
-        _source_cvv: "{{ all_cvv_response.json.results | selectattr('environments', 'defined') | selectattr('environments', 'select', 'match', '.*' + source_lifecycle_environment + '.*') | list | first | default(none) }}"
+        _source_cvv_candidates: "{{ _source_cvv_candidates | default([]) + [item] }}"
+      when: source_lifecycle_environment in (item.environments | default([]) | map(attribute='name') | list)
+      loop: "{{ all_cvv_response.json.results }}"
+      loop_control:
+        label: "Version {{ item.version }}"
 
-    - name: Validate Content View Version found in source environment
+    - name: Validate exactly one Content View Version found in source environment
       ansible.builtin.assert:
         that:
-          - _source_cvv is not none
-          - _source_cvv.version is defined
-          - _source_cvv.id is defined
+          - _source_cvv_candidates is defined
+          - _source_cvv_candidates | length == 1
         fail_msg: |-
-          No Content View Version found in source environment:
+          Content View Version validation failed:
           Source Environment: {{ source_lifecycle_environment }}
           Content View: {{ content_view_name }}
-          Please ensure a version is published and promoted to {{ source_lifecycle_environment }}
+          Found: {{ _source_cvv_candidates | default([]) | length }} versions
+
+          {% if (_source_cvv_candidates | default([]) | length) == 0 %}
+          No version is promoted to {{ source_lifecycle_environment }}.
+          Please ensure a version is published and promoted to this environment.
+          {% else %}
+          Multiple versions found in {{ source_lifecycle_environment }}.
+          This should not happen - check Content View configuration.
+          {% endif %}
 
     - name: Extract source Content View Version information
       ansible.builtin.set_fact:
-        content_view_version: "{{ _source_cvv.version }}"
-        _cvv_id: "{{ _source_cvv.id }}"
-        _cvv_environments: "{{ _source_cvv.environments }}"
+        _source_cvv: "{{ _source_cvv_candidates[0] }}"
+        content_view_version: "{{ _source_cvv_candidates[0].version }}"
+        _cvv_id: "{{ _source_cvv_candidates[0].id }}"
+        _cvv_environments: "{{ _source_cvv_candidates[0].environments }}"
 
     - name: Check if already promoted to target environment
       ansible.builtin.set_fact:
         _already_promoted: "{{ target_lifecycle_environment in (_cvv_environments | map(attribute='name') | list) }}"
+
+    - name: Find Content View Version in Prod environment
+      ansible.builtin.set_fact:
+        _prod_cvv_candidates: "{{ _prod_cvv_candidates | default([]) + [item] }}"
+      when: prod_environment in (item.environments | default([]) | map(attribute='name') | list)
+      loop: "{{ all_cvv_response.json.results }}"
+      loop_control:
+        label: "Version {{ item.version }}"
+      vars:
+        prod_environment: "RHEL7_Prod"
+
+    - name: Validate Dev and Prod versions are different
+      ansible.builtin.assert:
+        that:
+          - _prod_cvv_candidates is defined
+          - _prod_cvv_candidates | length == 1
+          - _source_cvv_candidates[0].version != _prod_cvv_candidates[0].version
+        fail_msg: |-
+          Dev and Prod version validation failed:
+          Dev version: {{ _source_cvv_candidates[0].version }}
+          Prod versions found: {{ _prod_cvv_candidates | default([]) | length }}
+
+          Requirements:
+          - Dev and Prod must have different versions
+          - This ensures the demo environment is set up correctly
+
+    - name: Extract Prod Content View Version information
+      ansible.builtin.set_fact:
+        _prod_cvv: "{{ _prod_cvv_candidates[0] }}"
+        _prod_cvv_id: "{{ _prod_cvv_candidates[0].id }}"
 
     - name: Display Content View Version information
       ansible.builtin.debug:
@@ -160,7 +202,11 @@
           Current Environments: {{ _cvv_environments | map(attribute='name') | list | join(', ') }}
           Already promoted to {{ target_lifecycle_environment }}: {{ _already_promoted }}
 
-    - name: Get Content View Version Errata
+          Prod Environment Version:
+          Version: {{ _prod_cvv.version }}
+          ID: {{ _prod_cvv_id }}
+
+    - name: Get Dev Content View Version Errata
       ansible.builtin.uri:
         url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _cvv_id }}/errata?per_page=1000"
         method: GET
@@ -175,27 +221,61 @@
       become: false
       no_log: true
 
-    - name: Check if target RHSA is included
+    - name: Check if target RHSA is included in Dev
       ansible.builtin.set_fact:
-        _rhsa_included: "{{ errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
+        _dev_rhsa_included: "{{ errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
 
-    - name: Validate target RHSA is included
+    - name: Get Prod Content View Version Errata
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _prod_cvv_id }}/errata?per_page=1000"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: prod_errata_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Check if target RHSA is excluded from Prod
+      ansible.builtin.set_fact:
+        _prod_rhsa_included: "{{ prod_errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
+
+    - name: Validate RHSA is in Dev but not in Prod
       ansible.builtin.assert:
         that:
-          - _rhsa_included | bool
+          - _dev_rhsa_included | bool
+          - not (_prod_rhsa_included | bool)
         fail_msg: |-
-          Target RHSA not found in Content View Version:
+          RHSA validation failed:
           RHSA: {{ target_rhsa }}
-          Content View: {{ content_view_name }}
-          Version: {{ content_view_version }}
+          Dev version {{ content_view_version }}: {% if _dev_rhsa_included %}INCLUDED ✓{% else %}NOT FOUND ✗{% endif %}
+          Prod version {{ _prod_cvv.version }}: {% if _prod_rhsa_included %}INCLUDED ✗{% else %}EXCLUDED ✓{% endif %}
 
-          Please ensure the Content View includes the required RHSA.
-          This version may be outdated or missing required errata filters.
+          Requirements:
+          - Dev must include {{ target_rhsa }}
+          - Prod must exclude {{ target_rhsa }}
+
+          {% if not (_dev_rhsa_included | bool) %}
+          Dev version does not include the required RHSA.
+          Run setup-patch-demo.sh to create the correct Content View configuration.
+          {% endif %}
+
+          {% if _prod_rhsa_included | bool %}
+          Prod version already includes the RHSA.
+          Demo environment may have been corrupted or already executed.
+          Run RHEL-Patch-Demo-Reset to restore the demo environment.
+          {% endif %}
 
     - name: Display RHSA verification result
       ansible.builtin.debug:
         msg: |-
-          ✅ Target RHSA {{ target_rhsa }} is included in version {{ content_view_version }}
+          ✅ RHSA validation passed:
+          - Dev version {{ content_view_version }}: includes {{ target_rhsa }}
+          - Prod version {{ _prod_cvv.version }}: excludes {{ target_rhsa }}
 
     - name: Get target Lifecycle Environment information
       ansible.builtin.uri:

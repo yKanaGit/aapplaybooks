@@ -227,9 +227,31 @@ def setup_job_template(controller, dry_run):
 
     if existing_template:
         template_id = existing_template["id"]
+        needs_update = False
+        updates = []
+
+        # Get full template details
+        if not dry_run:
+            template_detail = controller.call(f"job_templates/{template_id}/", f"Get {template_name} details")
+        else:
+            template_detail = existing_template
+
+        # Check extra_vars
+        desired_extra_vars = template_def.get("extra_vars", {})
+        existing_extra_vars = yaml.safe_load(template_detail.get("extra_vars", "{}") or "{}")
+
+        # Remove old fixed version if present
+        if "content_view_version" in existing_extra_vars:
+            updates.append("Remove fixed content_view_version")
+            needs_update = True
+
+        # Check if source_lifecycle_environment is missing
+        if "source_lifecycle_environment" not in existing_extra_vars:
+            updates.append("Add source_lifecycle_environment")
+            needs_update = True
 
         # Verify and add missing credentials
-        existing_creds = existing_template.get("summary_fields", {}).get("credentials", [])
+        existing_creds = template_detail.get("summary_fields", {}).get("credentials", [])
 
         # Handle both integer ID array and dictionary array formats
         if existing_creds:
@@ -243,55 +265,80 @@ def setup_job_template(controller, dry_run):
         missing_cred_assocs = [c for c in credentials if c["id"] not in existing_cred_ids]
 
         if missing_cred_assocs:
+            updates.append(f"Add credentials: {', '.join(c['name'] for c in missing_cred_assocs)}")
+            needs_update = True
+
+        # Check survey
+        survey_spec = template_def.get("survey_spec")
+        survey_needs_update = False
+
+        if survey_spec and template_def.get("survey_enabled"):
+            if not dry_run:
+                existing_survey = controller.call(f"job_templates/{template_id}/survey_spec/",
+                                                 f"Check survey for {template_name}")
+                existing_survey_spec = existing_survey.get("spec", [])
+            else:
+                existing_survey_spec = []
+
+            # Check if survey structure differs
+            desired_survey_spec = survey_spec.get("spec", [])
+            if len(existing_survey_spec) != len(desired_survey_spec):
+                updates.append(f"Update survey ({len(existing_survey_spec)} -> {len(desired_survey_spec)} questions)")
+                survey_needs_update = True
+            elif existing_survey_spec:
+                # Check if question names match
+                existing_vars = {q.get("variable") for q in existing_survey_spec}
+                desired_vars = {q.get("variable") for q in desired_survey_spec}
+                if existing_vars != desired_vars:
+                    updates.append(f"Update survey variables: {existing_vars} -> {desired_vars}")
+                    survey_needs_update = True
+
+        # Perform updates
+        if needs_update or survey_needs_update:
             if dry_run:
                 print(f"  [UPDATE] {template_name} (exists, ID: {template_id})")
-                print(f"    Missing credential associations: {', '.join(c['name'] for c in missing_cred_assocs)}")
+                for update in updates:
+                    print(f"    - {update}")
+                if survey_needs_update:
+                    print(f"    - Update survey spec")
             else:
                 print(f"  ✓ {template_name} (exists, ID: {template_id})")
+
+                # Update extra_vars
+                if any("content_view_version" in u or "source_lifecycle_environment" in u for u in updates):
+                    controller.update(f"job_templates/{template_id}/",
+                                    f"Update extra_vars for {template_name}",
+                                    {"extra_vars": yaml.dump(desired_extra_vars)})
+                    print(f"    ✅ Updated extra_vars")
+
+                # Add missing credentials
                 for cred in missing_cred_assocs:
                     controller.create(f"job_templates/{template_id}/credentials/",
                                      f"Associate credential {cred['name']} to {template_name}",
                                      {"id": cred["id"]})
-                    print(f"    ✅ Associated missing credential: {cred['name']}")
-        else:
-            if dry_run:
-                print(f"  [SKIP] {template_name} (exists, ID: {template_id})")
-            else:
-                print(f"  ✓ {template_name} (exists, ID: {template_id})")
+                    print(f"    ✅ Associated credential: {cred['name']}")
 
-        # Setup survey (for both new and existing templates)
-        survey_spec = template_def.get("survey_spec")
-        if survey_spec and template_def.get("survey_enabled"):
-            # Check if survey already exists
-            if not dry_run:
-                existing_survey = controller.call(f"job_templates/{template_id}/survey_spec/",
-                                                 f"Check survey for {template_name}")
-                survey_exists = bool(existing_survey.get("spec"))
-            else:
-                survey_exists = False
-
-            if not survey_exists:
-                if dry_run:
-                    print(f"    Would create survey with {len(survey_spec.get('spec', []))} questions")
-                else:
-                    # Create survey
+                # Update survey
+                if survey_needs_update:
                     controller.create(f"job_templates/{template_id}/survey_spec/",
-                                     f"Create survey for {template_name}",
+                                     f"Update survey for {template_name}",
                                      survey_spec)
-                    print(f"    ✅ Created survey with {len(survey_spec.get('spec', []))} questions")
-            else:
-                print(f"    ✓ Survey already exists")
+                    print(f"    ✅ Updated survey ({len(survey_spec.get('spec', []))} questions)")
 
-            # Ensure survey_enabled is true
-            if not dry_run:
-                template_detail = controller.call(f"job_templates/{template_id}/", f"Get {template_name} details")
-                if not template_detail.get("survey_enabled"):
+                # Ensure survey_enabled is true
+                if survey_spec and template_def.get("survey_enabled") and not template_detail.get("survey_enabled"):
                     controller.update(f"job_templates/{template_id}/",
                                     f"Enable survey for {template_name}",
                                     {"survey_enabled": True})
                     print(f"    ✅ Enabled survey")
 
-        return {"created": [], "updated": [template_name] if missing_cred_assocs else [], "skipped": [] if missing_cred_assocs else [template_name]}
+            return {"created": [], "updated": [template_name], "skipped": []}
+        else:
+            if dry_run:
+                print(f"  [SKIP] {template_name} (exists, ID: {template_id}, no changes needed)")
+            else:
+                print(f"  ✓ {template_name} (exists, ID: {template_id}, no changes needed)")
+            return {"created": [], "updated": [], "skipped": [template_name]}
 
     # Create template
     if dry_run:
