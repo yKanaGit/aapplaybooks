@@ -326,9 +326,9 @@
         fail_msg: "target_rhsa must be RHSA-2023:7743, got: {{ target_rhsa }}"
       run_once: true
 
-    - name: Get Content View Version 4.0 information for Dev validation
+    - name: Get Content View Version {{ expected_dev_version }} information for Dev validation
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ expected_dev_version }}"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _dev_cvv.id }}"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -342,21 +342,23 @@
       no_log: true
       run_once: true
 
-    - name: Validate Dev environment has expected version 4.0
+    - name: Validate Dev environment has expected version {{ expected_dev_version }}
       ansible.builtin.assert:
         that:
-          - cvv_dev_response.json.results is defined
-          - cvv_dev_response.json.results | length == 1
-          - cvv_dev_response.json.results[0].version == expected_dev_version
-          - dev_environment in (cvv_dev_response.json.results[0].environments | map(attribute='name') | list)
+          - cvv_dev_response.json is defined
+          - cvv_dev_response.json.id == _dev_cvv.id | int
+          - cvv_dev_response.json.version == expected_dev_version
+          - cvv_dev_response.json.environments is defined
+          - dev_environment in (cvv_dev_response.json.environments | map(attribute='name') | list)
         fail_msg: |-
           Dev environment validation failed:
           Expected: {{ dev_environment }} with version {{ expected_dev_version }}
-          Found version: {{ cvv_dev_response.json.results[0].version | default('N/A') }}
-          Environments: {{ cvv_dev_response.json.results[0].environments | default([]) | map(attribute='name') | list }}
+          Found ID: {{ cvv_dev_response.json.id | default('N/A') }}
+          Found version: {{ cvv_dev_response.json.version | default('N/A') }}
+          Environments: {{ cvv_dev_response.json.environments | default([]) | map(attribute='name') | list }}
       run_once: true
 
-    - name: Validate Prod environment has expected version 3.0
+    - name: Validate Prod environment has expected version {{ expected_prod_version }}
       ansible.builtin.assert:
         that:
           - _prod_has_v3 | bool
@@ -455,7 +457,7 @@
       ansible.builtin.meta: end_play
       when: reset_mode == "dry-run"
 
-    - name: Promote Content View Version 3.0 to QA
+    - name: Promote Content View Version {{ reset_version }} to QA
       when: not (_qa_has_v3 | bool)
       block:
         - name: Execute promotion with force=true
@@ -532,9 +534,9 @@
               Result: {{ task_status.json.result }}
           run_once: true
 
-        - name: Verify promotion result
+        - name: Verify promotion result (with retry for API propagation)
           ansible.builtin.uri:
-            url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ reset_version }}"
+            url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _cvv_id }}"
             method: GET
             user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
             password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -547,23 +549,41 @@
           become: false
           no_log: true
           run_once: true
+          retries: 24
+          delay: 5
+          until: >
+            cvv_verify_response.json is defined and
+            cvv_verify_response.json.id is defined and
+            cvv_verify_response.json.environments is defined and
+            target_lifecycle_environment in (cvv_verify_response.json.environments | map(attribute='name') | list)
 
-        - name: Validate QA has v3.0 after promotion
+        - name: Validate QA has v{{ reset_version }} after promotion
           ansible.builtin.assert:
             that:
-              - target_lifecycle_environment in (cvv_verify_response.json.results[0].environments | map(attribute='name') | list)
-            fail_msg: "QA does not have v{{ reset_version }} after promotion"
+              - cvv_verify_response.json is defined
+              - cvv_verify_response.json.id == _cvv_id | int
+              - cvv_verify_response.json.environments is defined
+              - target_lifecycle_environment in (cvv_verify_response.json.environments | map(attribute='name') | list)
+            fail_msg: |-
+              QA does not have v{{ reset_version }} after promotion:
+              Expected: {{ target_lifecycle_environment }} in environments
+              Version ID: {{ _cvv_id }}
+              Actual environments: {{ cvv_verify_response.json.environments | default([]) | map(attribute='name') | list }}
           run_once: true
 
         - name: Validate Dev and Prod unchanged
           ansible.builtin.assert:
             that:
-              - (_dev_has_v3 | bool) == (dev_environment in (cvv_verify_response.json.results[0].environments | map(attribute='name') | list))
-              - (_prod_has_v3 | bool) == (prod_environment in (cvv_verify_response.json.results[0].environments | map(attribute='name') | list))
-            fail_msg: "Dev or Prod environment status changed unexpectedly"
+              - (_dev_has_v3 | bool) == (dev_environment in (cvv_verify_response.json.environments | map(attribute='name') | list))
+              - (_prod_has_v3 | bool) == (prod_environment in (cvv_verify_response.json.environments | map(attribute='name') | list))
+            fail_msg: |-
+              Dev or Prod environment status changed unexpectedly:
+              Expected Dev ({{ dev_environment }}): {{ _dev_has_v3 }}
+              Expected Prod ({{ prod_environment }}): {{ _prod_has_v3 }}
+              Actual environments: {{ cvv_verify_response.json.environments | default([]) | map(attribute='name') | list }}
           run_once: true
 
-    - name: Skip promotion if already at v3.0
+    - name: Skip promotion if already at v{{ reset_version }}
       ansible.builtin.debug:
         msg: |-
           ✅ QA already has Content View Version {{ reset_version }}
@@ -756,9 +776,9 @@
           Expected: {{ expected_curl_old }}, {{ expected_libcurl_old }}
           Actual: {{ final_rpm_versions.stdout_lines }}
 
-    - name: Verify Content View environments after reset
+    - name: Verify Content View v{{ expected_dev_version }} environments after reset
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ expected_dev_version }}"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _dev_cvv.id }}"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -772,9 +792,9 @@
       no_log: true
       run_once: true
 
-    - name: Verify Content View v3.0 environments after reset
+    - name: Verify Content View v{{ reset_version }} environments after reset
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ reset_version }}"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _cvv_id }}"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -791,13 +811,17 @@
     - name: Validate Dev and Prod environments unchanged after reset
       ansible.builtin.assert:
         that:
-          - dev_environment in (cvv_dev_final.json.results[0].environments | map(attribute='name') | list)
-          - prod_environment in (cvv_reset_final.json.results[0].environments | map(attribute='name') | list)
+          - cvv_dev_final.json is defined
+          - cvv_dev_final.json.environments is defined
+          - dev_environment in (cvv_dev_final.json.environments | map(attribute='name') | list)
+          - cvv_reset_final.json is defined
+          - cvv_reset_final.json.environments is defined
+          - prod_environment in (cvv_reset_final.json.environments | map(attribute='name') | list)
         fail_msg: |-
           Environment validation after reset failed:
           Expected: Dev has v{{ expected_dev_version }}, Prod has v{{ expected_prod_version }}
-          Dev environments: {{ cvv_dev_final.json.results[0].environments | default([]) | map(attribute='name') | list }}
-          Prod environments (v3.0): {{ cvv_reset_final.json.results[0].environments | default([]) | map(attribute='name') | list }}
+          Dev v{{ expected_dev_version }} environments: {{ cvv_dev_final.json.environments | default([]) | map(attribute='name') | list }}
+          Prod v{{ reset_version }} environments: {{ cvv_reset_final.json.environments | default([]) | map(attribute='name') | list }}
       run_once: true
 
     - name: Display reset completion summary

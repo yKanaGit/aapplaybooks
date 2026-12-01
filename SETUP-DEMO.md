@@ -794,11 +794,25 @@ echo $AAP_TOKEN
 
 ### デモリセット失敗
 
-**症状**: "Dev and Prod must have different versions"
+**症状1**: "Dev and Prod must have different versions"
 
 **対処**:
 - setup-patch-demo.sh再実行
 - Dev環境にのみ新バージョンが昇格されているか確認
+
+**症状2**: "list object has no element 0" または昇格後の検証でタイムアウト
+
+**原因**: Satellite APIのContent View Version情報反映に遅延が発生
+
+**対処**:
+- 自動的にリトライされます（最大120秒、5秒間隔）
+- タイムアウトした場合は、数分待機後に再実行してください
+- QAのContent Viewは既にリセット済みで、node1のRPMだけが未リセットの場合でも、安全に再実行できます
+
+**技術詳細**:
+- rhel-patch-demo-reset.ymlは昇格タスク成功後、Content View Version APIの状態反映を待機します
+- APIが一時的に空配列や古い情報を返す場合でも、エラーにならずリトライします
+- バージョン番号（v1.0/v2.0、v3.0/v4.0など）は環境に応じて動的に決定されます
 
 ## 参考情報
 
