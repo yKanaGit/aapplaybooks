@@ -766,21 +766,42 @@ done
 echo "" >&2
 
 # Final summary
-echo "=== Setup Complete ===" >&2
-echo "" >&2
-echo "Content View: ${DEMO_CV_NAME}" >&2
-echo "  Pre-patch: v${PREPATCH_VERSION} → Dev, QA, Prod" >&2
-echo "  Post-patch: v${POSTPATCH_VERSION} → Dev only" >&2
-echo "" >&2
-echo "Host assignments:" >&2
-echo "  ${NODE1_FQDN} → QA (pre-patch, curl ${OLD_VERSION})" >&2
-echo "  ${NODE2_FQDN} → Prod (pre-patch, curl ${OLD_VERSION})" >&2
-echo "" >&2
-echo "RHSA ${TARGET_RHSA}: Applicable=Yes, Installable=No" >&2
-echo "" >&2
-echo "Next steps (manual EDA/AAP integration):" >&2
-echo "1. Configure Satellite Webhook for CV promote events" >&2
-echo "2. Create EDA Event Source to receive Webhook" >&2
-echo "3. Create EDA Rulebook to trigger patch Job Template" >&2
-echo "4. Test: Promote post-patch to QA → triggers patch on node1" >&2
-echo "" >&2
+if ${VERIFY_MODE}; then
+    echo "=== Verification Complete ===" >&2
+    echo "" >&2
+    echo "Content View: ${DEMO_CV_NAME}" >&2
+    echo "" >&2
+    echo "Host assignments:" >&2
+    echo "  ${NODE1_FQDN} → QA" >&2
+    echo "  ${NODE2_FQDN} → Prod" >&2
+    echo "" >&2
+    echo "Package information:" >&2
+    echo "  katello-host-tools: Installed and configured" >&2
+    echo "  Package list: Uploaded to Satellite" >&2
+    echo "" >&2
+    echo "RHSA ${TARGET_RHSA}: Applicable=Yes, Installable=No" >&2
+    echo "" >&2
+    echo "Verification successful. Environment is ready for demo." >&2
+    echo "" >&2
+else
+    echo "=== Setup Complete ===" >&2
+    echo "" >&2
+    echo "Content View: ${DEMO_CV_NAME}" >&2
+    echo "  Pre-patch: v${PREPATCH_VERSION} → Dev, QA, Prod" >&2
+    echo "  Post-patch: v${POSTPATCH_VERSION} → Dev only" >&2
+    echo "" >&2
+    echo "Host assignments:" >&2
+    echo "  ${NODE1_FQDN} → QA (pre-patch, curl ${OLD_VERSION})" >&2
+    echo "  ${NODE2_FQDN} → Prod (pre-patch, curl ${OLD_VERSION})" >&2
+    echo "" >&2
+    echo "RHSA ${TARGET_RHSA}: Applicable=Yes, Installable=No" >&2
+    echo "" >&2
+    echo "Next steps (manual EDA/AAP integration):" >&2
+    echo "1. Configure Satellite Webhook for CV promote events" >&2
+    echo "2. Create EDA Event Source to receive Webhook" >&2
+    echo "3. Create EDA Rulebook to trigger patch Job Template" >&2
+    echo "4. Test: Promote post-patch to QA → triggers patch on node1" >&2
+    echo "" >&2
+fi
+
+exit 0
