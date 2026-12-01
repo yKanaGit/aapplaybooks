@@ -119,64 +119,62 @@ fi
 echo "Password required. Proceeding with bootstrap..."
 echo ""
 
-# Create remote script to handle authorized_keys update
-REMOTE_SCRIPT=$(cat <<'SCRIPT_END'
-set -euo pipefail
-
-PUBLIC_KEY="$1"
-BACKUP_DIR="${HOME}/.ssh/backup-$(date +%Y%m%d-%H%M%S)"
-
-# Create .ssh directory if not exists
-if [[ ! -d "${HOME}/.ssh" ]]; then
-    mkdir -p "${HOME}/.ssh"
-    chmod 700 "${HOME}/.ssh"
-fi
-
-# Backup existing authorized_keys
-if [[ -f "${HOME}/.ssh/authorized_keys" ]]; then
-    mkdir -p "${BACKUP_DIR}"
-    cp "${HOME}/.ssh/authorized_keys" "${BACKUP_DIR}/authorized_keys"
-    ORIGINAL_MODE=$(stat -c '%a' "${HOME}/.ssh/authorized_keys" 2>/dev/null || stat -f '%A' "${HOME}/.ssh/authorized_keys" 2>/dev/null)
-    echo "✓ Backed up authorized_keys to ${BACKUP_DIR}"
-    echo "✓ Original mode: ${ORIGINAL_MODE}"
-else
-    ORIGINAL_MODE="600"
-    echo "✓ No existing authorized_keys found"
-fi
-
-# Change mode to allow writing (if currently 400)
-chmod 600 "${HOME}/.ssh/authorized_keys" 2>/dev/null || true
-
-# Check if key already exists
-if [[ -f "${HOME}/.ssh/authorized_keys" ]] && grep -qF "${PUBLIC_KEY}" "${HOME}/.ssh/authorized_keys"; then
-    echo "✓ Public key already present"
-else
-    # Add public key
-    echo "${PUBLIC_KEY}" >> "${HOME}/.ssh/authorized_keys"
-    echo "✓ Public key added"
-fi
-
-# Restore original mode (or use 400 if was 400)
-if [[ "${ORIGINAL_MODE}" == "400" ]] || [[ "${ORIGINAL_MODE}" == "0400" ]]; then
-    chmod 400 "${HOME}/.ssh/authorized_keys"
-    echo "✓ Restored mode to 400"
-else
-    chmod 600 "${HOME}/.ssh/authorized_keys"
-    echo "✓ Set mode to 600"
-fi
-
-echo "✓ Bootstrap complete"
-SCRIPT_END
-)
+# Escape public key for safe shell embedding
+# This handles special characters, newlines, and trailing whitespace
+ESCAPED_PUBLIC_KEY=$(printf '%q' "${PUBLIC_KEY}")
 
 # Execute remote script via SSH (password will be prompted)
 echo "Connecting to remote host (password required)..."
 echo "Note: You will be prompted for the password by SSH"
 echo ""
 
-if ssh -p "${SSH_PORT}" -t "${REMOTE_USER_HOST}" "bash -s" <<EOF
-${REMOTE_SCRIPT}
-${PUBLIC_KEY}
+# Remote script with embedded public key
+if ssh -p "${SSH_PORT}" "${REMOTE_USER_HOST}" "bash -s" <<EOF
+set -euo pipefail
+
+PUBLIC_KEY=${ESCAPED_PUBLIC_KEY}
+BACKUP_DIR="\${HOME}/.ssh/backup-\$(date +%Y%m%d-%H%M%S)"
+
+# Create .ssh directory if not exists
+if [[ ! -d "\${HOME}/.ssh" ]]; then
+    mkdir -p "\${HOME}/.ssh"
+    chmod 700 "\${HOME}/.ssh"
+fi
+
+# Backup existing authorized_keys
+if [[ -f "\${HOME}/.ssh/authorized_keys" ]]; then
+    mkdir -p "\${BACKUP_DIR}"
+    cp "\${HOME}/.ssh/authorized_keys" "\${BACKUP_DIR}/authorized_keys"
+    ORIGINAL_MODE=\$(stat -c '%a' "\${HOME}/.ssh/authorized_keys" 2>/dev/null || stat -f '%A' "\${HOME}/.ssh/authorized_keys" 2>/dev/null)
+    echo "✓ Backed up authorized_keys to \${BACKUP_DIR}"
+    echo "✓ Original mode: \${ORIGINAL_MODE}"
+else
+    ORIGINAL_MODE="600"
+    echo "✓ No existing authorized_keys found"
+fi
+
+# Change mode to allow writing (if currently 400)
+chmod 600 "\${HOME}/.ssh/authorized_keys" 2>/dev/null || true
+
+# Check if key already exists
+if [[ -f "\${HOME}/.ssh/authorized_keys" ]] && grep -qF "\${PUBLIC_KEY}" "\${HOME}/.ssh/authorized_keys"; then
+    echo "✓ Public key already present"
+else
+    # Add public key
+    echo "\${PUBLIC_KEY}" >> "\${HOME}/.ssh/authorized_keys"
+    echo "✓ Public key added"
+fi
+
+# Restore original mode (or use 400 if was 400)
+if [[ "\${ORIGINAL_MODE}" == "400" ]] || [[ "\${ORIGINAL_MODE}" == "0400" ]]; then
+    chmod 400 "\${HOME}/.ssh/authorized_keys"
+    echo "✓ Restored mode to 400"
+else
+    chmod 600 "\${HOME}/.ssh/authorized_keys"
+    echo "✓ Set mode to 600"
+fi
+
+echo "✓ Bootstrap complete"
 EOF
 then
     echo ""

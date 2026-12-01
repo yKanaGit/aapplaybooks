@@ -138,16 +138,29 @@ INSIGHTS_SSH_USER=ec2-user
 ### Phase 1: SSH Access確立
 
 ```bash
-./bootstrap-ssh.sh lightspeed.env
+# lightspeed.envから環境変数を読み込む
+source lightspeed.env
+
+# bootstrap-ssh.shを実行
+./bootstrap-ssh.sh ${BASTION_USER}@${BASTION_HOST}
+
+# またはポート番号を指定する場合
+./bootstrap-ssh.sh -p ${BASTION_PORT} ${BASTION_USER}@${BASTION_HOST}
+
+# または別の公開鍵を使う場合
+./bootstrap-ssh.sh -i ~/.ssh/id_ed25519.pub ${BASTION_USER}@${BASTION_HOST}
 ```
 
 **実施内容**:
 - Mac SSH公開鍵をansible-1に追加
-- authorized_keys権限修正
+- authorized_keys権限修正（400モードの場合も対応）
+- 既存の公開鍵を保持
+- 同一公開鍵の重複登録を防止
+- パスワードなしSSH接続を検証
 
 **確認方法**:
 ```bash
-ssh -p <BASTION_PORT> <BASTION_USER>@<BASTION_HOST>
+ssh -p ${BASTION_PORT} ${BASTION_USER}@${BASTION_HOST}
 # パスワード入力なしでログインできればOK
 exit
 ```
