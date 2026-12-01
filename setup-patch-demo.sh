@@ -4,6 +4,16 @@
 #
 # Target: New RHDP environment from scratch
 # Scope: QA promote and node1 patch only (Prod/node2 out of scope)
+#
+# IMPORTANT: Hammer CLI options verified against Satellite 6.18 Hammer Reference
+# Unverified items (require real environment testing):
+#   - package list: --content-view-version option existence
+#   - package list: JSON field names (Version, Release, Epoch)
+#   - erratum list: --errata-restrict-installable option
+#   - content-view filter: --type erratum option value
+#
+# To verify these in your environment, run:
+#   tests/hammer-verification-commands.sh
 
 set -euo pipefail
 
@@ -116,7 +126,7 @@ echo "" >&2
 echo "=== Step 1: Precheck ===" >&2
 
 echo "Getting Organization ID..." >&2
-org_data=$(hammer_json "organization list --name '${ORGANIZATION}'")
+org_data=$(hammer_json "organization list --search 'name = \"${ORGANIZATION}\"'")
 if [[ "${org_data}" == "[]" ]]; then
     echo "✗ Organization '${ORGANIZATION}' not found" >&2
     exit 1
@@ -129,7 +139,7 @@ fi
 echo "✓ Organization '${ORGANIZATION}' (ID: ${ORG_ID})" >&2
 
 echo "Checking RHEL7-Patch-Demo existence..." >&2
-existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${DEMO_CV_NAME}'")
+existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
 if [[ "${existing_cv}" != "[]" ]]; then
     echo "✗ Content View '${DEMO_CV_NAME}' already exists" >&2
     echo "  For new environment only. Delete manually if needed." >&2
@@ -138,7 +148,7 @@ fi
 echo "✓ ${DEMO_CV_NAME} does not exist (OK for new setup)" >&2
 
 echo "Checking source Content View: ${SOURCE_CV_NAME}..." >&2
-source_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${SOURCE_CV_NAME}'")
+source_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${SOURCE_CV_NAME}\"'")
 if [[ "${source_cv}" == "[]" ]]; then
     echo "✗ Source Content View '${SOURCE_CV_NAME}' not found" >&2
     exit 1
@@ -180,6 +190,50 @@ done
 echo "" >&2
 
 if ${DRY_RUN}; then
+    echo "=== Testing reference commands ===" >&2
+
+    # Test repository list
+    echo "Testing repository list..." >&2
+    source_repos=$(hammer_json "repository list --organization '${ORGANIZATION}' --content-view '${SOURCE_CV_NAME}'" 2>&1 || echo "ERROR")
+    if [[ "${source_repos}" == "ERROR" ]] || echo "${source_repos}" | grep -qi "unrecognised\|error\|invalid"; then
+        echo "✗ repository list command may have issues" >&2
+        echo "  Response: ${source_repos}" >&2
+    else
+        repo_count=$(echo "${source_repos}" | jq -e '. | length' 2>/dev/null || echo "0")
+        echo "✓ repository list works (found ${repo_count} repositories)" >&2
+    fi
+
+    # Test package list help (check for --content-view-version option)
+    echo "Checking package list options..." >&2
+    pkg_help=$(hammer_exec "package list --help" 2>&1 || echo "ERROR")
+    if echo "${pkg_help}" | grep -q "content-view-version"; then
+        echo "✓ package list --content-view-version option exists" >&2
+    else
+        echo "⚠ package list --content-view-version option NOT FOUND" >&2
+        echo "  May need to use different approach for version filtering" >&2
+    fi
+
+    # Test erratum list help (check for --errata-restrict-installable)
+    echo "Checking erratum list options..." >&2
+    err_help=$(hammer_exec "erratum list --help" 2>&1 || echo "ERROR")
+    if echo "${err_help}" | grep -q "errata-restrict-installable"; then
+        echo "✓ erratum list --errata-restrict-installable option exists" >&2
+    else
+        echo "⚠ erratum list --errata-restrict-installable option NOT FOUND" >&2
+        echo "  May need to use different approach for installable filtering" >&2
+    fi
+
+    # Test content-view filter create help (check for --type erratum)
+    echo "Checking content-view filter create options..." >&2
+    filter_help=$(hammer_exec "content-view filter create --help" 2>&1 || echo "ERROR")
+    if echo "${filter_help}" | grep -q "erratum"; then
+        echo "✓ content-view filter --type erratum option exists" >&2
+    else
+        echo "⚠ content-view filter --type erratum option NOT FOUND" >&2
+        echo "  Check valid filter types" >&2
+    fi
+
+    echo "" >&2
     cat <<EOF >&2
 [DRY-RUN] Would execute:
 1. Get repositories from ${SOURCE_CV_NAME}
@@ -216,7 +270,7 @@ echo "" >&2
 # Step 3: Create demo Content View
 echo "=== Step 3: Create ${DEMO_CV_NAME} ===" >&2
 hammer_exec "content-view create --organization '${ORGANIZATION}' --name '${DEMO_CV_NAME}' --solve-dependencies false --repository-ids '${repo_ids}'" >/dev/null
-demo_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --name '${DEMO_CV_NAME}'")
+demo_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
 DEMO_CV_ID=$(echo "${demo_cv}" | jq -r '.[0]."Content View ID"')
 if [[ -z "${DEMO_CV_ID}" ]] || [[ "${DEMO_CV_ID}" == "null" ]]; then
     echo "✗ Failed to get Content View ID for ${DEMO_CV_NAME}" >&2
@@ -277,7 +331,7 @@ echo "" >&2
 echo "=== Step 7: Promote pre-patch to Dev, QA, Prod ===" >&2
 for env in "RHEL7_Dev" "RHEL7_QA" "RHEL7_Prod"; do
     echo "Promoting to ${env}..." >&2
-    env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --name '${env}'")
+    env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --search 'name = \"${env}\"'")
     if [[ "${env_data}" == "[]" ]]; then
         echo "✗ Lifecycle Environment '${env}' not found" >&2
         exit 1
@@ -358,7 +412,7 @@ echo "" >&2
 
 # Step 13: Promote to Dev only
 echo "=== Step 13: Promote post-patch to Dev only ===" >&2
-env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --name 'RHEL7_Dev'")
+env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --search 'name = \"RHEL7_Dev\"'")
 dev_id=$(echo "${env_data}" | jq -r '.[0].ID')
 if [[ -z "${dev_id}" ]] || [[ "${dev_id}" == "null" ]]; then
     echo "✗ Failed to get Lifecycle Environment ID for RHEL7_Dev" >&2
