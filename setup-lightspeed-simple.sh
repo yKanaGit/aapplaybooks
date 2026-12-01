@@ -215,48 +215,58 @@ if [[ "${MODE}" == "hosts" ]]; then
     # Check vulnerability data sync using systemctl and journalctl
     echo "Checking VMaaS sync history..." >&2
     sync_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-        # Check if VMaaS sync service has ever run successfully
+        # Get service status
+        result=\$(systemctl show -p Result iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
         exit_code=\$(systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
         active_state=\$(systemctl show -p ActiveState iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
+        last_exec=\$(systemctl show -p ExecMainStartTimestamp iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo '')
 
-        # Get last execution timestamp
-        last_exec=\$(systemctl show -p ExecMainStartTimestamp iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
-
-        echo \"EXIT:\${exit_code}:STATE:\${active_state}:TIME:\${last_exec}\"
+        echo \"RESULT:\${result}:EXIT:\${exit_code}:STATE:\${active_state}:TIME:\${last_exec}\"
     ")
 
     # Parse sync status
-    exit_code=$(echo "${sync_status}" | sed 's/EXIT:\([^:]*\).*/\1/')
+    result=$(echo "${sync_status}" | sed 's/RESULT:\([^:]*\).*/\1/')
+    exit_code=$(echo "${sync_status}" | sed 's/.*EXIT:\([^:]*\).*/\1/')
     active_state=$(echo "${sync_status}" | sed 's/.*STATE:\([^:]*\).*/\1/')
     last_exec=$(echo "${sync_status}" | sed 's/.*TIME:\(.*\)/\1/')
 
-    if [[ "${exit_code}" != "0" ]] && [[ "${active_state}" != "inactive" ]]; then
+    # Validate service state
+    if [[ "${result}" != "success" ]] || [[ "${exit_code}" != "0" ]] || [[ "${active_state}" != "inactive" ]] || [[ -z "${last_exec}" ]]; then
         echo "✗ VMaaS sync has not completed successfully" >&2
+        echo "Result: ${result}, Exit code: ${exit_code}, State: ${active_state}" >&2
         echo "Last execution: ${last_exec}" >&2
-        echo "Exit code: ${exit_code}, State: ${active_state}" >&2
         echo "Run with 'setup' mode first to sync vulnerability data" >&2
         exit 1
     fi
 
-    # Get sync results from journal logs
-    echo "Retrieving sync results..." >&2
+    # Get sync results from journal logs (filtered by last execution time)
+    echo "Retrieving sync results from logs..." >&2
     sync_results=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-        # Get logs from last successful run
-        logs=\$(journalctl -u iop-service-vuln-vmaas-sync.service --no-pager -n 1000)
+        # Get logs since last execution
+        logs=\$(journalctl -u iop-service-vuln-vmaas-sync.service --since '${last_exec}' --no-pager 2>/dev/null || echo '')
 
-        # Extract CVE and repository counts from most recent sync
-        cve_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ CVEs' | tail -1 | grep -o '[0-9]\\+' || echo '0')
-        repo_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ repositories' | tail -1 | grep -o '[0-9]\\+' || echo '0')
+        # Extract CVE count: Fetched X CVEs from VMaaS
+        cve_count=\$(echo \"\${logs}\" | grep -o 'Fetched [0-9]\\+ CVEs from VMaaS' | tail -1 | grep -o '[0-9]\\+' || echo '0')
 
-        echo \"CVE:\${cve_count}:REPO:\${repo_count}\"
-    " 2>/dev/null || echo "CVE:0:REPO:0")
+        # Extract repository count: Fetched X repos
+        repo_count=\$(echo \"\${logs}\" | grep -o 'Fetched [0-9]\\+ repos' | tail -1 | grep -o '[0-9]\\+' || echo '0')
+
+        # Check for completion markers
+        has_metadata=\$(echo \"\${logs}\" | grep 'Finished syncing CVE metadata' | wc -l)
+        has_finished=\$(echo \"\${logs}\" | grep 'VMaaS sync finished' | wc -l)
+
+        echo \"CVE:\${cve_count}:REPO:\${repo_count}:META:\${has_metadata}:FIN:\${has_finished}\"
+    " 2>/dev/null || echo "CVE:0:REPO:0:META:0:FIN:0")
 
     cve_count=$(echo "${sync_results}" | sed 's/CVE:\([0-9]*\).*/\1/')
-    repo_count=$(echo "${sync_results}" | sed 's/.*REPO:\([0-9]*\)/\1/')
+    repo_count=$(echo "${sync_results}" | sed 's/.*REPO:\([0-9]*\).*/\1/')
+    has_metadata=$(echo "${sync_results}" | sed 's/.*META:\([0-9]*\).*/\1/')
+    has_finished=$(echo "${sync_results}" | sed 's/.*FIN:\([0-9]*\)/\1/')
 
-    if [[ "${cve_count}" == "0" ]] && [[ "${repo_count}" == "0" ]]; then
-        echo "✗ No sync results found in logs" >&2
-        echo "VMaaS sync may not have completed successfully" >&2
+    # Validate sync completion
+    if [[ "${cve_count}" == "0" ]] || [[ "${has_metadata}" == "0" ]] || [[ "${has_finished}" == "0" ]]; then
+        echo "✗ Sync completion validation failed" >&2
+        echo "CVEs: ${cve_count}, Metadata: ${has_metadata}, Finished: ${has_finished}" >&2
         echo "Run with 'setup' mode first to sync vulnerability data" >&2
         exit 1
     fi
@@ -422,40 +432,45 @@ if [[ "${MODE}" == "setup" ]]; then
     echo "=== Phase 4: Sync Vulnerability Data ===" >&2
     echo "" >&2
 
-    # Step 1: Check for existing reposcan process
-    echo "Checking for existing reposcan processes..." >&2
+    # Step 1: Check for existing reposcan task
+    echo "Checking for existing reposcan tasks..." >&2
     reposcan_check=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-        # Check podman logs for recent reposcan activity
-        if podman logs --since 10m iop-service-vuln-vmaas-reposcan 2>/dev/null | grep -q 'Starting to sync'; then
-            echo 'REPOSCAN_ACTIVE'
+        # Check podman logs for recent reposcan task activity
+        # Note: iop-service-vmaas-reposcan.service is a persistent service (always running)
+        recent_logs=\$(podman logs --since 10m iop-service-vuln-vmaas-reposcan 2>/dev/null || echo '')
+
+        # Check if a task is in progress
+        if echo \"\${recent_logs}\" | grep -q 'Another task already in progress'; then
+            echo 'TASK_IN_PROGRESS'
+        # Check if task just finished
+        elif echo \"\${recent_logs}\" | grep -q 'task finished'; then
+            echo 'TASK_COMPLETED'
         else
-            # Check if service is running
-            if systemctl is-active iop-service-vuln-vmaas-reposcan.service >/dev/null 2>&1; then
-                echo 'SERVICE_ACTIVE'
-            else
-                echo 'IDLE'
-            fi
+            echo 'IDLE'
         fi
     " 2>/dev/null || echo "UNKNOWN")
 
-    if [[ "${reposcan_check}" == "REPOSCAN_ACTIVE" ]] || [[ "${reposcan_check}" == "SERVICE_ACTIVE" ]]; then
-        echo "⚠ Reposcan process is active. Waiting for it to complete..." >&2
+    if [[ "${reposcan_check}" == "TASK_IN_PROGRESS" ]]; then
+        echo "⚠ Reposcan task is in progress. Waiting for completion..." >&2
         echo "This may take 5-10 minutes. Checking every 30 seconds..." >&2
 
-        # Wait for reposcan to complete
+        # Wait for reposcan task to complete
         max_wait=600
         elapsed=0
         while (( elapsed < max_wait )); do
             check=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-                if systemctl is-active iop-service-vuln-vmaas-reposcan.service >/dev/null 2>&1; then
-                    echo 'RUNNING'
+                recent_logs=\$(podman logs --since 2m iop-service-vuln-vmaas-reposcan 2>/dev/null || echo '')
+                if echo \"\${recent_logs}\" | grep -q 'task finished'; then
+                    echo 'FINISHED'
+                elif echo \"\${recent_logs}\" | grep -q 'Another task already in progress'; then
+                    echo 'IN_PROGRESS'
                 else
-                    echo 'STOPPED'
+                    echo 'UNKNOWN'
                 fi
             " 2>/dev/null || echo "UNKNOWN")
 
-            if [[ "${check}" == "STOPPED" ]]; then
-                echo "✓ Reposcan process completed" >&2
+            if [[ "${check}" == "FINISHED" ]]; then
+                echo "✓ Reposcan task completed" >&2
                 break
             fi
 
@@ -465,15 +480,15 @@ if [[ "${MODE}" == "setup" ]]; then
         done
 
         if (( elapsed >= max_wait )); then
-            echo "⚠ Reposcan still running after ${max_wait}s" >&2
+            echo "⚠ Reposcan task timeout after ${max_wait}s" >&2
             echo "Proceeding anyway, but sync may fail with HTTP 429..." >&2
         fi
 
-        # Wait for reposcan to settle before starting sync
-        echo "Waiting for process to settle (30s)..." >&2
+        # Wait for DB changes to be reflected
+        echo "Waiting for database changes to settle (30s)..." >&2
         sleep 30
     else
-        echo "✓ No active reposcan process detected" >&2
+        echo "✓ No active reposcan task detected" >&2
     fi
     echo "" >&2
 
@@ -566,30 +581,37 @@ if [[ "${MODE}" == "setup" ]]; then
         echo "✓ VMaaS sync started" >&2
     fi
 
-    # Wait for reposcan to complete
-    echo "Waiting for VMaaS reposcan (max 10 minutes)..." >&2
+    # Wait for sync to complete
+    echo "Waiting for VMaaS sync (max 10 minutes)..." >&2
     max_wait=600
     elapsed=0
 
     while (( elapsed < max_wait )); do
-        service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-service-vuln-vmaas-sync.service 2>/dev/null || echo 'unknown'")
+        service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ActiveState iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown'")
 
         if [[ "${service_status}" == "inactive" ]]; then
-            # Check exit code
-            exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo '1'")
+            # Check exit code and result
+            status_info=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+                result=\$(systemctl show -p Result iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
+                exit_code=\$(systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo '1')
+                echo \"RESULT:\${result}:EXIT:\${exit_code}\"
+            ")
 
-            if [[ "${exit_code}" == "0" ]]; then
-                echo "✓ VMaaS reposcan completed" >&2
+            result=$(echo "${status_info}" | sed 's/RESULT:\([^:]*\).*/\1/')
+            exit_code=$(echo "${status_info}" | sed 's/.*EXIT:\([0-9]*\)/\1/')
+
+            if [[ "${result}" == "success" ]] && [[ "${exit_code}" == "0" ]]; then
+                echo "✓ VMaaS sync completed" >&2
                 break
             else
-                echo "✗ VMaaS reposcan failed (exit: ${exit_code})" >&2
+                echo "✗ VMaaS sync failed (result: ${result}, exit: ${exit_code})" >&2
                 # Show recent logs
                 echo "Recent logs:" >&2
-                ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "journalctl -u iop-service-vuln-vmaas-sync.service --since '5 minutes ago' --no-pager | tail -20" >&2
+                ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "journalctl -u iop-service-vuln-vmaas-sync.service --since '@${sync_start_time}' --no-pager | tail -20" >&2
                 exit 1
             fi
         elif [[ "${service_status}" == "failed" ]]; then
-            echo "✗ VMaaS reposcan service failed" >&2
+            echo "✗ VMaaS sync service failed" >&2
             exit 1
         fi
 
@@ -598,7 +620,7 @@ if [[ "${MODE}" == "setup" ]]; then
     done
 
     if (( elapsed >= max_wait )); then
-        echo "✗ VMaaS reposcan timeout after ${max_wait}s" >&2
+        echo "✗ VMaaS sync timeout after ${max_wait}s" >&2
         exit 1
     fi
     echo "" >&2
@@ -609,31 +631,36 @@ if [[ "${MODE}" == "setup" ]]; then
         # Get logs since sync started
         logs=\$(journalctl -u iop-service-vuln-vmaas-sync.service --since '@${sync_start_time}' --no-pager)
 
-        # Extract CVE and repository counts
-        cve_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ CVEs' | tail -1 | grep -o '[0-9]\\+')
-        repo_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ repositories' | tail -1 | grep -o '[0-9]\\+')
+        # Extract CVE count: Fetched X CVEs from VMaaS
+        cve_count=\$(echo \"\${logs}\" | grep -o 'Fetched [0-9]\\+ CVEs from VMaaS' | tail -1 | grep -o '[0-9]\\+' || echo '0')
 
-        if [[ -n \"\${cve_count}\" ]] && [[ -n \"\${repo_count}\" ]]; then
-            echo \"CVE:\${cve_count}:REPO:\${repo_count}\"
-        else
-            echo 'NO_RESULTS'
-        fi
+        # Extract repository count: Fetched X repos
+        repo_count=\$(echo \"\${logs}\" | grep -o 'Fetched [0-9]\\+ repos' | tail -1 | grep -o '[0-9]\\+' || echo '0')
+
+        # Check for completion markers
+        has_metadata=\$(echo \"\${logs}\" | grep 'Finished syncing CVE metadata' | wc -l)
+        has_finished=\$(echo \"\${logs}\" | grep 'VMaaS sync finished' | wc -l)
+
+        echo \"CVE:\${cve_count}:REPO:\${repo_count}:META:\${has_metadata}:FIN:\${has_finished}\"
     ")
 
-    if [[ "${sync_results}" == "NO_RESULTS" ]]; then
-        echo "⚠ Could not parse sync results from logs" >&2
-        echo "Sync completed but log format may have changed" >&2
-    else
-        cve_count=$(echo "${sync_results}" | sed 's/.*CVE:\([0-9]*\).*/\1/')
-        repo_count=$(echo "${sync_results}" | sed 's/.*REPO:\([0-9]*\).*/\1/')
+    cve_count=$(echo "${sync_results}" | sed 's/CVE:\([0-9]*\).*/\1/')
+    repo_count=$(echo "${sync_results}" | sed 's/.*REPO:\([0-9]*\).*/\1/')
+    has_metadata=$(echo "${sync_results}" | sed 's/.*META:\([0-9]*\).*/\1/')
+    has_finished=$(echo "${sync_results}" | sed 's/.*FIN:\([0-9]*\)/\1/')
 
-        echo "✓ Sync results:" >&2
-        echo "  - CVEs: ${cve_count}" >&2
-        echo "  - Repositories: ${repo_count} (may be 0 for differential sync)" >&2
+    if [[ "${cve_count}" == "0" ]] || [[ "${has_metadata}" == "0" ]] || [[ "${has_finished}" == "0" ]]; then
+        echo "✗ Sync verification failed" >&2
+        echo "CVEs: ${cve_count}, Metadata marker: ${has_metadata}, Finished marker: ${has_finished}" >&2
+        exit 1
+    fi
 
-        if [[ "${cve_count}" -lt 1000 ]]; then
-            echo "⚠ Warning: CVE count is low (${cve_count}). Initial sync typically yields >60,000" >&2
-        fi
+    echo "✓ Sync results:" >&2
+    echo "  - CVEs: ${cve_count}" >&2
+    echo "  - Repositories: ${repo_count} (may be 0 for differential sync)" >&2
+
+    if [[ "${cve_count}" -lt 1000 ]]; then
+        echo "⚠ Warning: CVE count is low (${cve_count}). Initial sync typically yields >60,000" >&2
     fi
 
     echo "" >&2

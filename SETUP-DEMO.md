@@ -253,18 +253,18 @@ sudo podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | gre
 # VMaaS Sync終了コード確認
 sudo systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value
 
-# 同期結果確認
-sudo journalctl -u iop-service-vuln-vmaas-sync.service --no-pager | grep -E "Synced.*CVEs|Synced.*repositories"
+# 同期結果確認（実際のログ形式）
+sudo journalctl -u iop-service-vuln-vmaas-sync.service --no-pager | grep -E "Fetched.*CVEs from VMaaS|Fetched.*repos|Finished syncing CVE metadata|VMaaS sync finished"
 ```
 
 **既知の問題**:
 
-Phase 4のreposcan中に以下のエラーが発生する場合がありますが、同期結果には影響しません:
+Phase 4のreposcan中に以下のエラーが発生する場合があります:
 ```
 PostgreSQL: stack depth limit exceeded
 ```
 
-このエラーはRHEL 8リポジトリのパッケージ関連付け処理で発生しますが、reposcanは自動的にリトライして最終的に成功します。
+このエラーはRHEL 8リポジトリのパッケージ関連付け処理で発生します。RHEL 7の脆弱性評価への影響は未確認です。
 
 #### 2. AAP Lightspeed Credential Type作成
 

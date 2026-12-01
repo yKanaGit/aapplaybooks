@@ -1,0 +1,27 @@
+# Test fixture: VMaaS sync log samples
+
+## Normal sync (CVE 68997, repos 10)
+Dec 01 10:30:00 satellite.example.com vmaas-sync[12345]: INFO:__main__:Starting VMaaS sync
+Dec 01 10:30:05 satellite.example.com vmaas-sync[12345]: INFO:__main__:Fetched 68997 CVEs from VMaaS
+Dec 01 10:30:10 satellite.example.com vmaas-sync[12345]: INFO:__main__:Finished syncing CVE metadata
+Dec 01 10:30:15 satellite.example.com vmaas-sync[12345]: INFO:__main__:Fetched 10 repos, updated since 1970-01-01T00:00:00+00:00
+Dec 01 10:30:20 satellite.example.com vmaas-sync[12345]: INFO:__main__:Fetched 0 OSs from VMaaS
+Dec 01 10:30:25 satellite.example.com vmaas-sync[12345]: INFO:__main__:VMaaS sync finished.
+
+## Differential sync (repos 0)
+Dec 01 11:00:00 satellite.example.com vmaas-sync[12346]: INFO:__main__:Starting VMaaS sync
+Dec 01 11:00:05 satellite.example.com vmaas-sync[12346]: INFO:__main__:Fetched 5000 CVEs from VMaaS
+Dec 01 11:00:10 satellite.example.com vmaas-sync[12346]: INFO:__main__:Finished syncing CVE metadata
+Dec 01 11:00:15 satellite.example.com vmaas-sync[12346]: INFO:__main__:Fetched 0 repos, updated since 2026-12-01T00:00:00+00:00
+Dec 01 11:00:20 satellite.example.com vmaas-sync[12346]: INFO:__main__:Fetched 0 OSs from VMaaS
+Dec 01 11:00:25 satellite.example.com vmaas-sync[12346]: INFO:__main__:VMaaS sync finished.
+
+## Sync failed
+Dec 01 12:00:00 satellite.example.com vmaas-sync[12347]: INFO:__main__:Starting VMaaS sync
+Dec 01 12:00:05 satellite.example.com vmaas-sync[12347]: ERROR:__main__:Failed to connect to VMaaS
+Dec 01 12:00:06 satellite.example.com vmaas-sync[12347]: ERROR:__main__:Sync failed
+
+## Reposcan logs
+Dec 01 09:00:00 satellite.example.com reposcan[12340]: Import repositories from Katello + Sync repositories + Sync CVE map task request ignored. Another task already in progress.
+Dec 01 09:00:01 satellite.example.com reposcan[12340]: 429 PUT /api/v1/sync
+Dec 01 09:05:00 satellite.example.com reposcan[12341]: Import repositories from Katello + Sync repositories + Sync CVE map task finished: ['OK, OK, OK', 'OK', 'OK', 'SKIPPED'].
