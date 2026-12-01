@@ -1,0 +1,477 @@
+"""Execute the real master with offline substitutes for SSH and provisioning commands."""
+
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DOMAIN = "example.sandbox.test"
+OTHER = "second.sandbox.test"
+PASSWORD = r"""  quote'" spaces $HOME `literal` \ &  """
+REGISTRY_PASSWORD = r"""one'" two $HOME \ &"""
+SSH_PASSWORD = r"""ssh '" $HOME \ &"""
+AAP_TOKEN = "oauth_Test.42~+/=="
+SLACK_URL = "https://example.invalid/hooks/fixture?a=red&b=blue"
+AAP_SCRIPTS = [
+    "setup-vulnerability-report.py",
+    "setup-eda-patch-workflow.py",
+    "setup-content-view-promote.py",
+    "setup-patch-demo-reset.py",
+]
+
+
+def require(condition, message):
+    if not condition:
+        sys.exit(f"Mock contract violation: {message}")
+
+
+def mock_event(event):
+    with open(os.environ["MOCK_TRACE"], "a") as trace:
+        print(event, file=trace)
+    if os.environ.get("MOCK_FAIL") == event:
+        sys.exit(42)
+
+
+def config_from(path):
+    result = subprocess.check_output(
+        ["/bin/bash", "-c", 'set -a; source "$1"; env -0', "bash", path],
+        text=True,
+    )
+    return dict(item.split("=", 1) for item in result.split("\0") if item)
+
+
+def check_config(path):
+    values = config_from(path)
+    expected = {
+        "BASTION_USER": "student",
+        "BASTION_HOST": f"ansible-1.{os.environ['MOCK_DOMAIN']}",
+        "BASTION_PORT": "22",
+        "SATELLITE_HOST": "satellite",
+        "SATELLITE_USER": "ec2-user",
+        "NODE1_USER": "ec2-user",
+        "NODE1_HOST": "node1",
+        "NODE1_HOSTNAME": "node1.example.com",
+        "INSIGHTS_INSTALL_HOSTS": "node1 node2 node3",
+        "INSIGHTS_REGISTER_HOSTS": "node1 node2",
+        "INSIGHTS_SSH_USER": "ec2-user",
+        "INSIGHTS_HOST_DOMAIN": "example.com",
+    }
+    require(all(values.get(name) == value for name, value in expected.items()), "SSH and Insights config")
+
+
+def check_satellite():
+    env = os.environ
+    require(env.get("SATELLITE_USERNAME") == "admin", "Satellite API user")
+    require(env.get("SATELLITE_PASSWORD") == PASSWORD, "Satellite password round trip")
+    require(env.get("SATELLITE_URL") == f"https://satellite.{env['MOCK_DOMAIN']}", "Satellite URL")
+
+
+def check_aap():
+    require(os.environ.get("AAP_URL") == f"https://ansible-1.{os.environ['MOCK_DOMAIN']}", "AAP URL")
+    require(os.environ.get("AAP_TOKEN") == AAP_TOKEN, "AAP OAuth token round trip")
+
+
+def mock_ssh(args):
+    require(len(args) > 1, "SSH arguments")
+    host, command = (args[-3], "bash -s") if args[-2:] == ["bash", "-s"] else args[-2:]
+    domain = os.environ["MOCK_DOMAIN"]
+    require(host == f"student@ansible-1.{domain}", "Bastion target")
+    home = Path(os.environ["MOCK_REMOTE"]) / domain
+    if os.environ.get("MOCK_COMPONENT") == "patch-verify":
+        remote = sys.stdin.read()
+        require("StrictHostKeyChecking=yes" in remote and "UpdateHostKeys=no" in remote, "nested SSH is read-only")
+        if "organization list" in remote:
+            print('[{"Name":"Default Organization","Id":12}]')
+        elif "content-view list" in remote:
+            name = "RHEL7-Patch-Demo" if "RHEL7-Patch-Demo" in remote else "RHEL7"
+            print(f'[{{"Name":"{name}","Content View ID":34}}]')
+        elif "host list" in remote:
+            name = "node1.example.com" if "node1.example.com" in remote else "node2.example.com"
+            print(f'[{{"Name":"{name}","Id":56}}]')
+        elif "rpm -q" in remote:
+            print("curl-7.29.0-59.el7_9.1.x86_64")
+        elif "erratum list" in remote:
+            print('[]' if "--errata-restrict-installable true" in remote else '[{"Errata ID":"RHSA-2023:7743"}]')
+        else:
+            require(False, "patch verify attempted an unexpected remote command")
+        mock_event("patch-read")
+        return
+    if command == "true":
+        mock_event("ssh:connect")
+        if os.environ.get("MOCK_SSH_PASSWORD") == "1" and not (home / "key-installed").exists():
+            sys.exit(255)
+        return
+    require("StrictHostKeyChecking=yes" in args and "UpdateHostKeys=no" in args, "read-only SSH options")
+    if command.startswith("getent ahostsv4 satellite"):
+        mock_event("ssh:satellite-address")
+        print("192.0.2.17")
+    elif "cmp -s" in command or "mv -fT" in command:
+        mock_event("eda:credentials:read" if "cmp -s" in command else "eda:credentials:write")
+        result = subprocess.run(["/bin/bash", "-c", command], env={**os.environ, "HOME": str(home)})
+        sys.exit(result.returncode)
+    elif command.startswith('"$HOME/eda-demo/manage-rulebook.sh" '):
+        action = command.rsplit(" ", 1)[-1]
+        mock_event(f"eda:{action}")
+        saved = config_from(home / "eda-demo/credentials.env")
+        require(saved.get("AAP_TOKEN") == AAP_TOKEN, "EDA file holds the AAP token")
+        require(len(saved.get("WEBHOOK_TOKEN", "")) == 64, "EDA file holds the generated Webhook token")
+        if action == "start":
+            (home / "eda-demo/running").touch()
+        else:
+            sys.exit(0 if (home / "eda-demo/running").is_file() else 1)
+    else:
+        require(False, "unrecognized SSH command")
+
+
+def mock_command(command, args):
+    env = os.environ
+    if command == "ssh":
+        mock_ssh(args)
+    elif command == "stat":
+        print(f"{stat.S_IMODE(os.stat(args[-1]).st_mode):o}")
+    elif command == "mv":
+        src, dest = map(Path, args[-2:])
+        if dest.name == "phase":
+            mock_event(f"record:{src.read_text().strip()}")
+        os.replace(src, dest)
+    elif command == "openssl":
+        mock_event("openssl")
+        # A different value for each newly initialized test environment.
+        print(("a" if env["MOCK_DOMAIN"] == DOMAIN else "b") * 64)
+    elif command == "nohup":
+        require(env.get("EDA_CONTROLLER_TOKEN") == AAP_TOKEN, "actual manager uses its saved AAP token")
+        require(env.get("webhook_token") == "a" * 64, "actual manager uses its saved event token")
+        require(all(AAP_TOKEN not in arg and "a" * 64 not in arg for arg in args), "EDA tokens stay out of argv")
+        (Path(env["HOME"]) / "listener").write_text(str(os.getpid()))
+    elif command in ("ps", "ss"):
+        listener = Path(env["HOME"]) / "listener"
+        if listener.is_file():
+            pid = listener.read_text()
+            if command == "ps":
+                if args[1] != pid:
+                    sys.exit(1)
+                print(f"ansible-rulebook {Path(env['HOME']) / 'eda-demo/satellite-promote.yml'}")
+            else:
+                print(f'LISTEN users:(("ansible-rulebook",pid={pid},fd=4))')
+        elif command == "ps":
+            sys.exit(1)
+    elif command == "python3":
+        if args[:2] == ["-B", "-c"]:
+            return
+        require(args[:2] == ["-m", "venv"], "local Python installs the configured venv")
+        mock_event("venv")
+        venv_bin = Path(args[2]) / "bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin / "python").symlink_to(Path(env["MOCK_BIN"]) / "python")
+    elif command == "python":
+        if args[:2] == ["-m", "pip"]:
+            mock_event("pip")
+            return
+        require(args[0] == "-B", "setup and verify avoid generating bytecode")
+        script = Path(args[1]).name
+        if script == "setup-satellite-webhook.py":
+            check_satellite()
+            check_config(args[2])
+            require(env.get("SATELLITE_SSH_HOST") == "satellite", "Webhook resolves the internal Satellite route")
+            require(len(env.get("WEBHOOK_TOKEN", "")) == 64, "Satellite receives the generated event token")
+            operation = args[3] if len(args) > 3 else "setup"
+            mock_event(f"satellite:{operation}")
+            if operation == "--lookup":
+                print("12 34")
+        else:
+            require(script in AAP_SCRIPTS and len(args) == 2, "AAP Python scripts accept only environment credentials")
+            check_aap()
+            if script == AAP_SCRIPTS[0]:
+                check_satellite()
+                require(env.get("SLACK_WEBHOOK_URL") == SLACK_URL, "the single Slack Webhook")
+                require(env.get("SATELLITE_SSH_USER") == "ec2-user", "Satellite SSH credential")
+                require(env.get("SATELLITE_SSH_HOST") == "192.0.2.17", "dynamic Satellite SSH address")
+                require(env.get("SATELLITE_ORGANIZATION_ID") == "12", "dynamic Satellite organization")
+                require(env.get("SATELLITE_LOCATION_ID") == "34", "dynamic Satellite location")
+            mock_event(script)
+    elif command == "restore-demo.sh":
+        check_aap()
+        require(args in (["--non-interactive"], ["--verify-demo"]), "restore invocation")
+        mock_event(f"restore:{args[0]}")
+    elif command == "bootstrap-ssh.sh":
+        require(args[-1] == f"student@ansible-1.{env['MOCK_DOMAIN']}", "bootstrap destination")
+        require(Path(args[1]).name == "test key.pub", "SSH key path with spaces")
+        mock_event("bootstrap")
+        if env.get("MOCK_SSH_PASSWORD") == "1":
+            require(env.get("DEMO_SSH_PASSWORD") == SSH_PASSWORD, "SSH password round trip")
+            (Path(env["MOCK_REMOTE"]) / env["MOCK_DOMAIN"] / "key-installed").touch()
+    elif command in ("setup-lightspeed-simple.sh", "setup-patch-demo.sh", "setup-eda-rulebook.sh"):
+        check_config(args[0])
+        mode = args[1]
+        if command == "setup-lightspeed-simple.sh":
+            mock_event(f"lightspeed:{mode}")
+            if mode == "setup":
+                require(env.get("REGISTRY_USERNAME") == "registry-fixture", "registry user")
+                require(env.get("REGISTRY_PASSWORD") == REGISTRY_PASSWORD, "registry password round trip")
+        elif command == "setup-patch-demo.sh":
+            mock_event(f"patch:{mode}")
+            if mode == "probe":
+                print(env.get("MOCK_CV", "absent"))
+        else:
+            mock_event(f"rulebook:{mode}")
+            if mode == "deploy":
+                check_satellite()
+                require(env.get("EDA_SETUP_MANAGED") == "1", "integrated deploy is non-interactive")
+                (Path(env["MOCK_REMOTE"]) / env["MOCK_DOMAIN"] / "eda-demo").mkdir(exist_ok=True)
+    else:
+        require(False, f"unrecognized mock binary {command}")
+
+
+class MasterScriptTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="setup-demo-mock-")
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.repo = self.base / "project"
+        self.repo.mkdir()
+        self.remote = self.base / "bastion"
+        for domain in (DOMAIN, OTHER):
+            (self.remote / domain).mkdir(parents=True)
+        self.bin = self.base / "bin"
+        self.bin.mkdir()
+        self.trace = self.base / "trace"
+        self.key = self.base / "test key.pub"
+        self.key.write_text("synthetic SSH public key\n")
+        shutil.copy2(ROOT / "setup-demo.sh", self.repo)
+        dispatch = self.base / "mock"
+        dispatch.write_text(
+            f"#!{sys.executable}\nimport os, sys\nsys.dont_write_bytecode = True\n"
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+            "from test_setup_demo_mock import mock_command\n"
+            "mock_command(os.path.basename(sys.argv[0]), sys.argv[1:])\n"
+        )
+        dispatch.chmod(0o700)
+        for name in ["ssh", "python3", "python", "openssl", "stat", "mv", "nohup", "ps", "ss"]:
+            (self.bin / name).symlink_to(dispatch)
+        for name in [
+            "bootstrap-ssh.sh", "setup-lightspeed-simple.sh", "setup-patch-demo.sh",
+            "restore-demo.sh", "setup-eda-rulebook.sh",
+        ]:
+            (self.repo / name).symlink_to(dispatch)
+
+    def env(self, domain=DOMAIN, **extra):
+        return {
+            **os.environ, **extra, "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "LC_ALL": "C", "MOCK_BIN": str(self.bin), "MOCK_REMOTE": str(self.remote),
+            "MOCK_TRACE": str(self.trace), "MOCK_DOMAIN": domain,
+        }
+
+    def run_master(self, *args, domain=DOMAIN, fresh=False, ssh_password=False, **extra):
+        lines = ["", "", str(self.key), PASSWORD, AAP_TOKEN, SLACK_URL, "registry-fixture", REGISTRY_PASSWORD]
+        if ssh_password:
+            lines.append(SSH_PASSWORD)
+            extra["MOCK_SSH_PASSWORD"] = "1"
+        result = subprocess.run(
+            [str(self.repo / "setup-demo.sh"), "--domain", domain, *args],
+            input="\n".join(lines) + "\n" if fresh else "\n",
+            text=True, capture_output=True, cwd=self.base, env=self.env(domain, **extra), timeout=45,
+        )
+        for secret in (PASSWORD, REGISTRY_PASSWORD, SSH_PASSWORD, AAP_TOKEN, SLACK_URL, "a" * 64, "b" * 64):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        return result
+
+    def events(self):
+        return self.trace.read_text().splitlines() if self.trace.exists() else []
+
+    def state(self, domain=DOMAIN):
+        return self.repo / ".demo-local/rhdp" / domain
+
+    def assert_progress(self, phase, domain=DOMAIN):
+        self.assertEqual((self.state(domain) / "phase").read_text().strip(), str(phase))
+        self.assertFalse((self.state(domain) / "lock").exists())
+
+    def assert_ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def snapshot(self):
+        snapshot = {}
+        for root in (self.repo, self.remote):
+            for path in root.rglob("*"):
+                if not path.is_symlink():
+                    info = path.stat()
+                    snapshot[path] = (info.st_mode, info.st_mtime_ns, path.read_bytes() if path.is_file() else None)
+        return snapshot
+
+    def test_full_setup_runs_phases_in_order_and_records_each_once(self):
+        result = self.run_master(fresh=True)
+        self.assert_ok(result)
+        self.assertEqual(self.events(), [
+            "openssl", "ssh:connect", "venv", "pip", "record:0", "bootstrap", "ssh:connect", "record:1",
+            "patch:probe", "lightspeed:precheck", "lightspeed:setup", "lightspeed:verify", "record:2",
+            "patch:probe", "patch:setup", "satellite:--verify-baseline", "record:3",
+            "restore:--non-interactive", "satellite:--lookup", "ssh:satellite-address", *AAP_SCRIPTS, "record:4",
+            "eda:credentials:read", "rulebook:precheck", "rulebook:setup", "rulebook:deploy",
+            "eda:credentials:write", "eda:credentials:read", "record:5",
+            "eda:credentials:read", "satellite:setup", "eda:start", "eda:check", "record:6",
+            "ssh:connect", "lightspeed:verify", "patch:verify", "satellite:--verify-baseline",
+            "restore:--verify-demo", "satellite:--verify", "eda:credentials:read", "eda:check", "record:7",
+        ])
+        self.assert_progress(7)
+        for path in [self.state() / "credentials.env", self.state() / "lightspeed.env",
+                     self.remote / DOMAIN / "eda-demo/credentials.env"]:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        saved = config_from(self.state() / "credentials.env")
+        self.assertEqual(saved["SATELLITE_PASSWORD"], PASSWORD)
+        self.assertEqual(saved["REGISTRY_PASSWORD"], REGISTRY_PASSWORD)
+        self.assertNotIn("BASTION_PASSWORD", saved)
+
+    def test_failure_stops_in_aap_phase_and_explicit_resume(self):
+        result = self.run_master(fresh=True, MOCK_FAIL=AAP_SCRIPTS[1])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Phase 4", result.stderr)
+        self.assertEqual(self.events()[-1], AAP_SCRIPTS[1])
+        self.assert_progress(3)
+        self.trace.unlink()
+        self.assert_ok(self.run_master("--from", "4"))
+        self.assertEqual(self.events()[0], "restore:--non-interactive")
+        self.assertNotIn("patch:setup", self.events())
+        self.assertNotIn("openssl", self.events())
+        self.assert_progress(7)
+
+    def test_cannot_skip_unfinished_phases(self):
+        self.assertNotEqual(self.run_master("--from", "4").returncode, 0)
+        self.assertEqual(self.events(), [])
+
+    def test_dry_run_ignores_missing_credentials_and_writes_nothing(self):
+        before = self.snapshot()
+        result = self.run_master("--dry-run")
+        self.assert_ok(result)
+        self.assertEqual(sum(line.startswith("Phase ") for line in result.stdout.splitlines()), 8)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_verify_and_completed_rerun_use_only_read_checks(self):
+        self.assert_ok(self.run_master(fresh=True))
+        expected = [
+            "ssh:connect", "lightspeed:verify", "patch:verify", "satellite:--verify-baseline",
+            "restore:--verify-demo", "satellite:--verify", "eda:credentials:read", "eda:check",
+        ]
+        self.trace.unlink()
+        before = self.snapshot()
+        self.assert_ok(self.run_master("--verify"))
+        self.assertEqual(self.events(), expected)
+        self.assertEqual(self.snapshot(), before)
+        self.trace.unlink()
+        self.assert_ok(self.run_master())
+        self.assertEqual(self.events(), expected)
+        self.assert_progress(7)
+
+    def test_verify_without_saved_environment_writes_nothing(self):
+        before = self.snapshot()
+        self.assertNotEqual(self.run_master("--verify").returncode, 0)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_final_verification_failure_never_records_phase7(self):
+        result = self.run_master(fresh=True, MOCK_FAIL="restore:--verify-demo")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("environment ready", result.stdout)
+        self.assertEqual(self.events()[-1], "restore:--verify-demo")
+        self.assert_progress(6)
+        self.trace.unlink()
+        self.assert_ok(self.run_master())
+        self.assertEqual(self.events().count("record:7"), 1)
+        self.assertNotIn("eda:start", self.events())
+
+    def test_verify_failure_is_read_only(self):
+        self.assert_ok(self.run_master(fresh=True))
+        self.trace.unlink()
+        before = self.snapshot()
+        self.assertNotEqual(self.run_master("--verify", MOCK_FAIL="eda:check").returncode, 0)
+        self.assertNotIn("eda:start", self.events())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_environment_separation_and_token_reuse(self):
+        self.assert_ok(self.run_master(fresh=True))
+        before = (self.state() / "credentials.env").read_bytes()
+        self.trace.unlink()
+        self.assert_ok(self.run_master(domain=OTHER, fresh=True))
+        self.assert_progress(7, OTHER)
+        first = config_from(self.state() / "credentials.env")["WEBHOOK_TOKEN"]
+        second = config_from(self.state(OTHER) / "credentials.env")["WEBHOOK_TOKEN"]
+        self.assertNotEqual(first, second)
+        self.assertEqual((self.state() / "credentials.env").read_bytes(), before)
+        self.assertEqual(self.events().count("openssl"), 1)
+
+    def test_existing_content_view_is_verified_without_setup(self):
+        self.assert_ok(self.run_master(fresh=True, MOCK_CV="present"))
+        self.assertNotIn("lightspeed:setup", self.events())
+        self.assertNotIn("patch:setup", self.events())
+        self.assert_progress(7)
+
+    def test_partial_content_view_stops_without_recreating_it(self):
+        result = self.run_master(fresh=True, MOCK_CV="present", MOCK_FAIL="patch:verify")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.events()[-1], "patch:verify")
+        self.assertNotIn("patch:setup", self.events())
+        self.assert_progress(2)
+
+    def test_first_use_bastion_password_is_passed_only_to_bootstrap(self):
+        self.assert_ok(self.run_master(fresh=True, ssh_password=True))
+        self.assertNotIn("BASTION_PASSWORD", (self.state() / "credentials.env").read_text())
+
+    def test_retry_start_after_phase6_failure_keeps_credentials(self):
+        self.assertNotEqual(self.run_master(fresh=True, MOCK_FAIL="eda:start").returncode, 0)
+        self.assert_progress(5)
+        path = self.remote / DOMAIN / "eda-demo/credentials.env"
+        before = path.read_bytes()
+        self.trace.unlink()
+        self.assert_ok(self.run_master("--from", "6"))
+        self.assertNotIn("eda:credentials:write", self.events())
+        self.assertEqual(path.read_bytes(), before)
+        self.assert_progress(7)
+
+    def test_real_patch_verify_uses_only_read_commands(self):
+        self.assert_ok(self.run_master(fresh=True))
+        self.trace.unlink()
+        result = subprocess.run(
+            [str(ROOT / "setup-patch-demo.sh"), str(self.state() / "lightspeed.env"), "verify"],
+            env=self.env(MOCK_COMPONENT="patch-verify"), capture_output=True, text=True, timeout=10,
+        )
+        self.assert_ok(result)
+        self.assertGreater(len(self.events()), 6)
+
+    def test_real_manager_starts_in_a_fresh_session_with_saved_credentials(self):
+        self.assert_ok(self.run_master(fresh=True))
+        home = self.remote / DOMAIN
+        directory = home / "eda-demo"
+        (directory / "venv").mkdir()
+        (directory / "satellite-promote.yml").touch()
+        env = self.env(HOME=str(home))
+        for secret in ("AAP_URL", "AAP_TOKEN", "WEBHOOK_TOKEN", "EDA_CONTROLLER_TOKEN"):
+            env.pop(secret, None)
+        manager = str(ROOT / "scripts/eda/manage-rulebook.sh")
+
+        def invoke(action):
+            return subprocess.run([manager, action], env=env, capture_output=True, text=True, timeout=10)
+
+        credentials = directory / "credentials.env"
+        credentials.chmod(0o644)
+        self.assertNotEqual(invoke("start").returncode, 0)
+        self.assertFalse((home / "listener").exists())
+        credentials.chmod(0o600)
+        self.assert_ok(invoke("start"))
+        self.assert_ok(invoke("check"))
+        log = directory / "ansible-rulebook.log"
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
+        # A stale PID must fail verification and leave the file for explicit cleanup.
+        pidfile = directory / "ansible-rulebook.pid"
+        pidfile.write_text("99999999\n")
+        self.assertNotEqual(invoke("check").returncode, 0)
+        self.assertEqual(pidfile.read_text(), "99999999\n")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

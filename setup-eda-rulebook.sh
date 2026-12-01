@@ -2,6 +2,7 @@
 # EDA Rulebook Environment Setup for RHDP
 # Sets up OSS ansible-rulebook environment on ansible-1 server
 
+set +x
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -141,6 +142,16 @@ check_rulebook_running() {
     fi
 }
 
+satellite_get() {
+    local credentials="${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}"
+    credentials=${credentials//\\/\\\\}
+    credentials=${credentials//\"/\\\"}
+    credentials=${credentials//$'\n'/\\n}
+    credentials=${credentials//$'\r'/\\r}
+    printf 'user = "%s"\n' "${credentials}" |
+        curl -q --config - --fail --silent --show-error --insecure --max-time 30 "$1"
+}
+
 # === PRECHECK MODE ===
 if [[ "${MODE}" == "precheck" ]]; then
     echo "=== EDA Rulebook Setup Precheck ===" >&2
@@ -223,7 +234,7 @@ if [[ "${MODE}" == "setup" ]]; then
 
     # Install OS packages
     echo "Installing OS packages (python3.11, pip, java-${JAVA_VERSION})..." >&2
-    ssh_exec "sudo dnf install -y python3.11 python3.11-pip java-${JAVA_VERSION}-openjdk-devel" >&2
+    ssh_exec "sudo -n dnf install -y python3.11 python3.11-pip java-${JAVA_VERSION}-openjdk-devel" >&2
 
     # Create directory structure
     echo "Creating EDA directory structure..." >&2
@@ -301,6 +312,11 @@ if [[ "${MODE}" == "deploy" ]]; then
     SATELLITE_USERNAME="${SATELLITE_USERNAME:-}"
     SATELLITE_PASSWORD="${SATELLITE_PASSWORD:-}"
 
+    if [[ "${EDA_SETUP_MANAGED:-}" == 1 ]] &&
+        [[ -z "${SATELLITE_URL}" || -z "${SATELLITE_USERNAME}" || -z "${SATELLITE_PASSWORD}" ]]; then
+        echo "Error: Satellite API credentials are required for managed deployment" >&2
+        exit 1
+    fi
     if [[ -z "${SATELLITE_URL}" ]]; then
         read -rp "Satellite URL (e.g., https://satellite.example.com): " SATELLITE_URL
     fi
@@ -308,15 +324,15 @@ if [[ "${MODE}" == "deploy" ]]; then
         read -rp "Satellite username: " SATELLITE_USERNAME
     fi
     if [[ -z "${SATELLITE_PASSWORD}" ]]; then
-        read -rsp "Satellite password: " SATELLITE_PASSWORD
+        IFS= read -rsp "Satellite password: " SATELLITE_PASSWORD
         echo "" >&2
     fi
 
     # Get Organization ID
     echo "Fetching Satellite Organization ID..." >&2
-    org_response=$(curl -sk -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-        "${SATELLITE_URL}/katello/api/organizations" 2>/dev/null)
-    org_id=$(echo "${org_response}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['results'][0]['id'] if d.get('results') else '')" 2>/dev/null || echo "")
+    org_response=$(satellite_get "${SATELLITE_URL}/katello/api/organizations?search=name%3D%22Default%20Organization%22")
+    org_id=$(jq -er '[.results[] | select(.name == "Default Organization")] |
+        select(length == 1) | .[0].id | numbers' <<< "${org_response}") || org_id=
 
     if [[ -z "${org_id}" ]]; then
         echo "Error: Failed to fetch Organization ID from Satellite" >&2
@@ -327,9 +343,9 @@ if [[ "${MODE}" == "deploy" ]]; then
 
     # Get Content View ID
     echo "Fetching Content View ID for RHEL7-Patch-Demo..." >&2
-    cv_response=$(curl -sk -u "${SATELLITE_USERNAME}:${SATELLITE_PASSWORD}" \
-        "${SATELLITE_URL}/katello/api/content_views?search=name%3D%22RHEL7-Patch-Demo%22&organization_id=${org_id}" 2>/dev/null)
-    cv_id=$(echo "${cv_response}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['results'][0]['id'] if d.get('results') and len(d['results']) > 0 else '')" 2>/dev/null || echo "")
+    cv_response=$(satellite_get "${SATELLITE_URL}/katello/api/content_views?search=name%3D%22RHEL7-Patch-Demo%22&organization_id=${org_id}")
+    cv_id=$(jq -er '[.results[] | select(.name == "RHEL7-Patch-Demo")] |
+        select(length == 1) | .[0].id | numbers' <<< "${cv_response}") || cv_id=
 
     if [[ -z "${cv_id}" ]]; then
         echo "Error: Failed to fetch Content View ID for RHEL7-Patch-Demo" >&2
@@ -341,10 +357,16 @@ if [[ "${MODE}" == "deploy" ]]; then
     # Get ansible-1 internal IP address (use routing info)
     echo "Detecting ansible-1 internal IP address..." >&2
     # Get Satellite hostname from URL
-    satellite_host=$(echo "${SATELLITE_URL}" | sed 's|https\?://||' | sed 's|/.*||')
+    satellite_host="${SATELLITE_SSH_HOST:-}"
+    if [[ -z "${satellite_host}" ]]; then
+        satellite_host=$(printf '%s\n' "${SATELLITE_URL}" | sed -E 's|^https?://||;s|[/:].*||')
+    fi
+    [[ "${satellite_host}" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || exit 1
 
     # Get source IP when routing to Satellite
-    ansible1_ip=$(ssh_exec "ip route get \$(getent hosts ${satellite_host} | awk '{print \$1}' | head -1) 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I | awk '{print \$1}'" readonly)
+    ansible1_ip=$(ssh_exec "ip -4 route get \$(getent ahostsv4 ${satellite_host} | awk 'NR==1 {print \$1}') 2>/dev/null | grep -oP 'src \K[\d.]+'" readonly)
+    [[ "${ansible1_ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] ||
+        { echo "Error: could not resolve the Bastion route to Satellite" >&2; exit 1; }
     echo "  ansible-1 IP: ${ansible1_ip}" >&2
 
     # Update rulebook with dynamic values
@@ -353,16 +375,16 @@ if [[ "${MODE}" == "deploy" ]]; then
     trap 'rm -f "${temp_rulebook}"' EXIT
 
     # Use portable sed syntax (works on both GNU and BSD sed)
-    sed "s/host: [0-9.][0-9.]*/host: ${ansible1_ip}/" \
-        "${SCRIPT_DIR}/eda-rulebooks/${EDA_RULEBOOK_FILE}" | \
-    sed "s/organization_id == [0-9][0-9]*/organization_id == ${org_id}/" | \
-    sed "s/content_view_id == [0-9][0-9]*/content_view_id == ${cv_id}/" \
+    sed -e "s/__EDA_BIND_HOST__/${ansible1_ip}/" \
+        -e "s/__SATELLITE_ORG_ID__/${org_id}/" \
+        -e "s/__SATELLITE_CV_ID__/${cv_id}/" \
+        "${SCRIPT_DIR}/eda-rulebooks/${EDA_RULEBOOK_FILE}" \
         > "${temp_rulebook}"
 
     # Check if existing rulebook differs
     if ssh_exec "test -f ${EDA_RULEBOOK_DIR}/${EDA_RULEBOOK_FILE}" readonly 2>/dev/null; then
         echo "⚠ Existing rulebook found on ansible-1" >&2
-        if [[ "${DRY_RUN}" != "true" ]]; then
+        if [[ "${DRY_RUN}" != "true" && "${EDA_SETUP_MANAGED:-}" != 1 ]]; then
             read -p "Overwrite existing rulebook? (yes/no): " overwrite
             if [[ "${overwrite}" != "yes" ]]; then
                 echo "Deploy cancelled" >&2
@@ -398,6 +420,9 @@ if [[ "${MODE}" == "deploy" ]]; then
         else
             echo "[DRY-RUN] Would upload manage-rulebook.sh" >&2
         fi
+    else
+        echo "Error: scripts/eda/manage-rulebook.sh is missing" >&2
+        exit 1
     fi
 
     echo "" >&2

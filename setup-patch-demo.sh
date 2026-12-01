@@ -24,8 +24,8 @@ CONFIG_FILE="${1:-${SCRIPT_DIR}/lightspeed.env}"
 MODE="${2:-setup}"
 
 # Validate mode
-if [[ "${MODE}" != "setup" ]] && [[ "${MODE}" != "dry-run" ]] && [[ "${MODE}" != "verify" ]]; then
-    echo "Error: Invalid mode '${MODE}'. Use 'setup', 'dry-run', or 'verify'" >&2
+if [[ "${MODE}" != "setup" && "${MODE}" != "dry-run" && "${MODE}" != "verify" && "${MODE}" != "probe" ]]; then
+    echo "Error: Invalid mode '${MODE}'. Use 'setup', 'dry-run', 'verify', or 'probe'" >&2
     exit 1
 fi
 
@@ -58,12 +58,13 @@ Setup Satellite patch demo environment.
 
 Arguments:
   CONFIG_FILE    Configuration file (default: lightspeed.env)
-  MODE           Operation mode: setup (default), dry-run, or verify
+  MODE           Operation mode: setup (default), dry-run, verify, or probe
 
 Modes:
   setup          Create new demo environment (new RHDP environment only)
   dry-run        Show planned operations without making changes
-  verify         Verify existing demo environment and re-sync package info
+  verify         Verify the existing pre-demo baseline using read-only checks
+  probe          Report whether the demo Content View exists
 
 Examples:
   ./$(basename "$0") lightspeed.env setup
@@ -117,9 +118,13 @@ ssh_exec() {
     local target_host="$2"
     local command="$3"
 
-    ssh -p "${BASTION_PORT}" -o BatchMode=yes -o LogLevel=ERROR \
+    local read_only_options=
+    if ${VERIFY_MODE} || [[ "${MODE}" == probe ]]; then
+        read_only_options='-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ControlPath=none'
+    fi
+    ssh -p "${BASTION_PORT}" -o BatchMode=yes -o LogLevel=ERROR ${read_only_options} \
         "${BASTION_USER}@${BASTION_HOST}" bash -s <<EOF
-ssh -o BatchMode=yes -o LogLevel=ERROR "${target_user}@${target_host}" 'sudo -n bash -s' <<'REMOTE_END'
+ssh -o BatchMode=yes -o LogLevel=ERROR ${read_only_options} "${target_user}@${target_host}" 'sudo -n bash -s' <<'REMOTE_END'
 ${command}
 REMOTE_END
 EOF
@@ -133,6 +138,13 @@ hammer_exec() {
 
 hammer_json() {
     hammer_exec "--output json $1"
+}
+
+new_version_id() {
+    jq -er --argjson before "$1" '
+        def ids: (.Versions // {}) | to_entries | map(.value.Id | tonumber);
+        (ids - ($before | ids)) | select(length == 1) | .[0] | select(. > 0)
+    ' <<< "$2"
 }
 
 # JSON validation helpers
@@ -199,33 +211,34 @@ if [[ -z "${ORG_ID}" ]] || [[ "${ORG_ID}" == "null" ]]; then
 fi
 echo "✓ Organization '${ORGANIZATION}' (ID: ${ORG_ID})" >&2
 
+echo "Checking ${DEMO_CV_NAME} existence..." >&2
+existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
+if ! is_valid_json_array "${existing_cv}"; then
+    echo "✗ Could not read existing Content Views" >&2
+    exit 1
+fi
+matching_cv=$(printf '%s\n' "${existing_cv}" | jq --arg name "${DEMO_CV_NAME}" '[.[] | select(.Name == $name)]')
+cv_count=$(printf '%s\n' "${matching_cv}" | jq 'length')
+if [[ "${cv_count}" -gt 1 ]]; then
+    echo "✗ Multiple Content Views match ${DEMO_CV_NAME}" >&2
+    exit 1
+fi
+if [[ "${MODE}" == probe ]]; then
+    if [[ "${cv_count}" -eq 1 ]]; then printf 'present\n'; else printf 'absent\n'; fi
+    exit 0
+fi
 if ! ${VERIFY_MODE}; then
-    echo "Checking RHEL7-Patch-Demo existence..." >&2
-    existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
-    if has_json_elements "${existing_cv}"; then
-        # Verify exact name match to avoid false positives from partial matches
-        cv_name=$(echo "${existing_cv}" | jq -r '.[0].Name // empty')
-        if [[ "${cv_name}" == "${DEMO_CV_NAME}" ]]; then
-            echo "✗ Content View '${DEMO_CV_NAME}' already exists" >&2
-            echo "  For new environment only. Delete manually if needed." >&2
-            exit 1
-        fi
+    if [[ "${cv_count}" -ne 0 ]]; then
+        echo "✗ Content View '${DEMO_CV_NAME}' already exists. Use verify to check it." >&2
+        exit 1
     fi
     echo "✓ ${DEMO_CV_NAME} does not exist (OK for new setup)" >&2
 else
-    echo "Checking RHEL7-Patch-Demo existence..." >&2
-    existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
-    if ! has_json_elements "${existing_cv}"; then
+    if [[ "${cv_count}" -ne 1 ]]; then
         echo "✗ Content View '${DEMO_CV_NAME}' not found (verify mode requires existing demo environment)" >&2
         exit 1
     fi
-    # Verify exact name match
-    cv_name=$(echo "${existing_cv}" | jq -r '.[0].Name // empty')
-    if [[ "${cv_name}" != "${DEMO_CV_NAME}" ]]; then
-        echo "✗ Content View name mismatch: expected '${DEMO_CV_NAME}', got '${cv_name}'" >&2
-        exit 1
-    fi
-    DEMO_CV_ID=$(echo "${existing_cv}" | jq -r '.[0]."Content View ID"')
+    DEMO_CV_ID=$(echo "${matching_cv}" | jq -r '.[0]."Content View ID"')
     if [[ -z "${DEMO_CV_ID}" ]] || [[ "${DEMO_CV_ID}" == "null" ]]; then
         echo "✗ Failed to get Content View ID for ${DEMO_CV_NAME}" >&2
         exit 1
@@ -270,6 +283,10 @@ done
 
 echo "Checking current RPM versions on hosts..." >&2
 for host in node1 node2; do
+    if ${VERIFY_MODE}; then
+        ssh_exec "${SSH_USER}" "${host}" "rpm -q katello-host-tools" >/dev/null ||
+            { echo "✗ katello-host-tools missing on ${host}" >&2; exit 1; }
+    fi
     for rpm in "${TARGET_RPMS[@]}"; do
         rpm_ver=$(ssh_exec "${SSH_USER}" "${host}" "rpm -q ${rpm}" || echo "not-installed")
         if [[ "${rpm_ver}" == "not-installed" ]]; then
@@ -462,24 +479,21 @@ echo "=== Step 5: Publish pre-patch version ===" >&2
 
 # Get existing version IDs before publish
 cv_info_before=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
-existing_ids=$(echo "${cv_info_before}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
 
 echo "Publishing ${DEMO_CV_NAME} (this may take several minutes)..." >&2
 hammer_exec "content-view publish --organization '${ORGANIZATION}' --id ${DEMO_CV_ID} --description 'Pre-patch: ${TARGET_RHSA} excluded'" >/dev/null
 
 # Get version IDs after publish and find the new one
 cv_info_after=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
-all_ids=$(echo "${cv_info_after}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
 
 # Find new version ID (ID that exists in all_ids but not in existing_ids)
-PREPATCH_CVV_ID=$(comm -13 <(echo "${existing_ids}") <(echo "${all_ids}") | head -1)
-if [[ -z "${PREPATCH_CVV_ID}" ]] || [[ "${PREPATCH_CVV_ID}" == "null" ]]; then
+if ! PREPATCH_CVV_ID=$(new_version_id "${cv_info_before}" "${cv_info_after}"); then
     echo "✗ Failed to identify newly published version" >&2
     exit 1
 fi
 
 # Get version details
-PREPATCH_VERSION=$(echo "${cv_info_after}" | jq -r ".Versions | to_entries | .[] | select(.value.Id == ${PREPATCH_CVV_ID}) | .value.Version")
+PREPATCH_VERSION=$(echo "${cv_info_after}" | jq -r ".Versions | to_entries | .[] | select((.value.Id | tonumber) == ${PREPATCH_CVV_ID}) | .value.Version")
 if [[ -z "${PREPATCH_VERSION}" ]] || [[ "${PREPATCH_VERSION}" == "null" ]]; then
     echo "✗ Failed to get version number for CVV ID ${PREPATCH_CVV_ID}" >&2
     exit 1
@@ -573,10 +587,7 @@ for host in node1 node2; do
 done
 echo "" >&2
 
-fi  # End of setup mode Steps 2-9
-
 # Step 9a: Install katello-host-tools and upload package information
-# This step runs in both setup and verify modes
 echo "=== Step 9a: Setup katello-host-tools ===" >&2
 for host in node1 node2; do
     echo "Checking katello-host-tools on ${host}..." >&2
@@ -597,10 +608,8 @@ for host in node1 node2; do
 done
 echo "" >&2
 
-if ! ${VERIFY_MODE}; then
-    # Setup mode: Continue with Steps 10-13
-    # Step 10: Delete filter
-    echo "=== Step 10: Delete Erratum filter ===" >&2
+# Step 10: Delete filter
+echo "=== Step 10: Delete Erratum filter ===" >&2
 hammer_exec "content-view filter delete --organization '${ORGANIZATION}' --name '${FILTER_NAME}' --content-view '${DEMO_CV_NAME}'" >/dev/null
 echo "✓ Deleted filter ${FILTER_NAME}" >&2
 echo "" >&2
@@ -610,24 +619,21 @@ echo "=== Step 11: Publish post-patch version ===" >&2
 
 # Get existing version IDs before publish
 cv_info_before=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
-existing_ids=$(echo "${cv_info_before}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
 
 echo "Publishing ${DEMO_CV_NAME} (this may take several minutes)..." >&2
 hammer_exec "content-view publish --organization '${ORGANIZATION}' --id ${DEMO_CV_ID} --description 'Post-patch: ${TARGET_RHSA} included'" >/dev/null
 
 # Get version IDs after publish and find the new one
 cv_info_after=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
-all_ids=$(echo "${cv_info_after}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
 
 # Find new version ID (ID that exists in all_ids but not in existing_ids)
-POSTPATCH_CVV_ID=$(comm -13 <(echo "${existing_ids}") <(echo "${all_ids}") | head -1)
-if [[ -z "${POSTPATCH_CVV_ID}" ]] || [[ "${POSTPATCH_CVV_ID}" == "null" ]]; then
+if ! POSTPATCH_CVV_ID=$(new_version_id "${cv_info_before}" "${cv_info_after}"); then
     echo "✗ Failed to identify newly published version" >&2
     exit 1
 fi
 
 # Get version details
-POSTPATCH_VERSION=$(echo "${cv_info_after}" | jq -r ".Versions | to_entries | .[] | select(.value.Id == ${POSTPATCH_CVV_ID}) | .value.Version")
+POSTPATCH_VERSION=$(echo "${cv_info_after}" | jq -r ".Versions | to_entries | .[] | select((.value.Id | tonumber) == ${POSTPATCH_CVV_ID}) | .value.Version")
 if [[ -z "${POSTPATCH_VERSION}" ]] || [[ "${POSTPATCH_VERSION}" == "null" ]]; then
     echo "✗ Failed to get version number for CVV ID ${POSTPATCH_CVV_ID}" >&2
     exit 1
@@ -672,7 +678,7 @@ echo "✓ Promoted to RHEL7_Dev" >&2
 echo "  (QA and Prod remain on pre-patch version)" >&2
 echo "" >&2
 
-fi  # End of setup mode Steps 10-13
+fi  # End of setup mode Steps 2-13
 
 # Step 14: Verify Applicable/Installable
 # This step runs in both setup and verify modes
@@ -756,28 +762,21 @@ for host in ${NODE1_FQDN} ${NODE2_FQDN}; do
 done
 echo "" >&2
 
-# Step 15: Send Insights data
-echo "=== Step 15: Send Insights data ===" >&2
-for host in node1 node2; do
-    echo "Sending from ${host}..." >&2
-    ssh_exec "${SSH_USER}" "${host}" "insights-client" >/dev/null
-    echo "✓ Sent from ${host}" >&2
-done
-echo "" >&2
+# Step 15: Send Insights data during setup.
+if ! ${VERIFY_MODE}; then
+    echo "=== Step 15: Send Insights data ===" >&2
+    for host in node1 node2; do
+        echo "Sending from ${host}..." >&2
+        ssh_exec "${SSH_USER}" "${host}" "insights-client" >/dev/null
+        echo "✓ Sent from ${host}" >&2
+    done
+fi
 
 # Final summary
 if ${VERIFY_MODE}; then
     echo "=== Verification Complete ===" >&2
     echo "" >&2
     echo "Content View: ${DEMO_CV_NAME}" >&2
-    echo "" >&2
-    echo "Host assignments:" >&2
-    echo "  ${NODE1_FQDN} → QA" >&2
-    echo "  ${NODE2_FQDN} → Prod" >&2
-    echo "" >&2
-    echo "Package information:" >&2
-    echo "  katello-host-tools: Installed and configured" >&2
-    echo "  Package list: Uploaded to Satellite" >&2
     echo "" >&2
     echo "RHSA ${TARGET_RHSA}: Applicable=Yes, Installable=No" >&2
     echo "" >&2

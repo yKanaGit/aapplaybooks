@@ -36,106 +36,53 @@
 
 ## 前提条件
 
-### RHDP環境
-
-- Satellite 6.18.3
-  - Lightspeed Technology Preview有効
-  - RHEL7-Patch-Demo Content View作成済み
-  - node1, node2登録済み
-- AAP 2.4+ (Controller 4.5+)
-  - Default Organization
-  - Workshop Inventory（node1, node2含む）
-  - Workshop Credential（SSH）
-  - Default Execution Environment
-- ansible-1（Bastion兼AAP Controller）
-  - SSH key-based認証
-  - sudo権限
-  - RHEL 9
-
-### Mac環境
-
-- macOS（zsh）
-- Python 3.9+
-- Ansible Core 2.15+（ansible-playbookコマンド）
-- SSH公開鍵（~/.ssh/id_rsa.pub等）
-- Git
-
-### 必要な認証情報
-
-#### Satellite
-- 管理者ユーザー名・パスワード
-- Lightspeed API Token（Technology Preview）
-- Organization名（Default Organization）
-
-#### AAP
-- OAuth 2.0 Token（Scope: Write）
-- Base URL（Gateway or Controller）
-
-#### Slack
-- Incoming Webhook URL（2つ）
-  - 脆弱性通知用
-  - パッチ完了通知用
-
-#### Webhook
-- Bearer Token（任意の秘密文字列、自分で生成）
-
-#### GitHub
-- リポジトリURL（このリポジトリ）
-- ブランチ（main）
+- 新規RHDP環境。Satellite 6.18.3、AAP 2.4〜2.6、RHEL 9のBastionを使用します。
+- SatelliteにソースContent View `RHEL7`、ライフサイクル環境 `RHEL7_Dev`、`RHEL7_QA`、`RHEL7_Prod`、対象ホストが払い出し済みであること。
+- AAPに `Default` Organization、`Workshop Inventory`、`Workshop Credential`、`Default execution environment` があること。AAP GUIでWriteスコープのOAuth Tokenを発行してください。
+- Bastionから `ec2-user` で `satellite`、`node1`、`node2`、`node3` にSSH接続できること。BastionがこれらのSSHホスト鍵を信頼しており、対象ホストでパスワードなしのsudoが使えること。
+- MacにPython 3.10以降、Git、OpenSSH、OpenSSL、curl、jq、SSH公開鍵があること。対応する秘密鍵をデフォルトのSSH設定かSSH Agentから使えるようにしてください。
 
 ## セットアップ手順
 
-### 🚀 簡易セットアップ（統合スクリプト）
-
-RHDP環境払い出し後、最小限のコマンドでデモ環境を構築：
+### 新規RHDP環境をまとめてセットアップ
 
 ```bash
-# 1. リポジトリクローン
-cd ~/
 git clone https://github.com/yKanaGit/aapplaybooks.git
 cd aapplaybooks
-
-# 2. 統合セットアップスクリプト実行
-./setup-demo.sh
+./setup-demo.sh --domain example.sandbox.test
 ```
 
-**必要な入力情報**:
-- RHDPドメイン（例: xxxxx.sandboxNNNN.opentlc.com）
-- RHDPユーザー名
-- Satellite adminパスワード
-- AAP OAuth2トークン
-- Slack Webhook URL（1つ）
+`--domain` を省略すると最初にRHDPドメインを尋ねます。 `ansible-1.` を除いたドメインを指定してください。BastionのSSHユーザーは既定で `student`、ポートは `22` です。セットアップ開始時にSatelliteの `admin` パスワード、AAP OAuth Token、両デモで共用するSlack Incoming Webhook URLを入力します。Red Hat Registry認証がSatelliteに設定済みの場合はRegistry入力を空欄にできます。Bastionの公開鍵認証が未設定の場合は、初回SSHのホスト鍵確認とBastionパスワードの入力も先に行います。Bastionパスワードはその実行中のSSH登録に使い、保存しません。
 
-URLやIPアドレスは自動的に導出されます。
+| Phase | 実施内容 |
+| --- | --- |
+| 0 | Macの前提コマンドを確認し、Python仮想環境と依存関係を準備 |
+| 1 | `bootstrap-ssh.sh` で公開鍵認証を設定 |
+| 2 | Lightspeedを構築し、node1・node2・node3にInsights Clientを導入、node1・node2を登録 |
+| 3 | Satellite Content Viewとパッチ適用前のベースラインを準備 |
+| 4 | `restore-demo.sh`、脆弱性レポート、EDA Workflow、Content View昇格、リセットの順にAAPリソースを構築 |
+| 5 | BastionにOSS ansible-rulebook環境、Rulebook、管理スクリプト、認証情報を配置 |
+| 6 | Satellite Webhookを設定し、BastionでRulebookを起動してポート5000の待ち受けを確認 |
+| 7 | Lightspeed、Satellite、AAP、Webhook、Rulebookを読み取り専用で確認 |
 
-**実行モード**:
-- 通常実行: `./setup-demo.sh`
-- Dry-run: `./setup-demo.sh --dry-run`
-- フェーズ指定: `./setup-demo.sh --from 4`
-- 検証のみ: `./setup-demo.sh --verify`
+```bash
+./setup-demo.sh --dry-run
+./setup-demo.sh --domain example.sandbox.test --verify
+./setup-demo.sh --domain example.sandbox.test --from 4
+```
 
-**実装済み機能**:
-- Phase 0: Mac環境準備（Python仮想環境、依存パッケージ）
-- Phase 1: SSH鍵認証設定（bootstrap-ssh.sh）
-- Phase 2: Lightspeed on Satellite構築（setup-lightspeed-simple.sh）
-- Phase 3: Content View構築（setup-patch-demo.sh）
-- Phase 4: AAP resources構築（各種Pythonスクリプト）
-- Phase 5: EDA rulebook環境構築（setup-eda-rulebook.sh）
-- Phase 6: Satellite webhook設定（setup-satellite-webhook.py）
-- Phase 7: 最終検証
+- `--dry-run` は実行計画を表示します。認証情報やSSH接続は不要です。
+- `--verify` は選択した環境の保存情報を読み、Phase 7だけを実行します。検証はパッチ適用前のベースラインを期待するため、GUIから昇格やパッチ適用を行った後に確認する場合は、先にデモのリセット手順を完了してください。
+- 通常実行は直前に完了したPhaseの次から再開します。全Phase完了済みなら再検証します。`--from N` は前段が同じ環境で完了している場合に使えます。Phase内で失敗した場合は修正後に同じコマンドを再実行します。
+- 作成済みのContent Viewは読み取り専用でベースラインを検査します。Phase 3の途中で止まり検査に失敗する場合は、Satellite GUIで作成済みのバージョン、ホスト割り当て、Errata状態を確認し、ベースラインを復旧してから再開してください。
+- Phase 4で既存AAPリソースとの競合が報告された場合は、エラーに表示されたProjectやテンプレートをAAP GUIで確認し、競合を解消してからPhase 4を再実行します。
+- Macの認証情報と進捗は `.demo-local/rhdp/<RHDP_DOMAIN>/` に保存されます。EDA Webhook Tokenは初回に生成して同じ環境で再利用します。Bastionの `~/eda-demo/credentials.env` は所有者だけが読み書きできます（`600`）。
 
-**実環境での未検証項目**:
-- 全Phase統合実行
-- エラー時の自動リカバリー
-- 複数RHDP環境間での認証情報分離
-- restore-demo.shの非対話実行
-- EDA rulebook自動起動
+構築完了後はAAP GUIからデモを操作します。初回の脆弱性ベースラインは `RHEL-Vulnerability-Diff` のSurveyで `initialize` を選んで作成します。
 
----
+### 個別スクリプトでの構築・切り分け
 
-### Phase別構築手順（推奨）
-
-以下の手順で個別にセットアップを実施できます。
+以下の手順では、手動で作成したルートディレクトリの `lightspeed.env` を使います。統合セットアップで生成した接続設定を使う場合は、対象環境の `.demo-local/rhdp/<RHDP_DOMAIN>/lightspeed.env` を指定してください。
 
 ### Phase 0: Mac環境準備
 
@@ -383,7 +330,7 @@ export AAP_URL='https://ansible-1.example.com'
 export AAP_TOKEN='your-aap-oauth-token'
 
 # Job Template作成
-./setup-vulnerability-report.py lightspeed.env
+./setup-vulnerability-report.py
 ```
 
 **実施内容**:
@@ -399,15 +346,7 @@ export AAP_TOKEN='your-aap-oauth-token'
 
 #### 5. 脆弱性通知の初期化
 
-初回実行でベースライン作成:
-```bash
-# AAP UIから実行:
-# Job Template: RHEL-Vulnerability-Report
-# Extra Variables:
-#   slack_incoming_webhook_url: <Slack Webhook URL>
-```
-
-**ベースラインファイル**: `satellite-vulnerability/output/vulnerability_baseline.json`
+AAP GUIで `RHEL-Vulnerability-Diff` を起動し、Surveyで実行モード `initialize` を選びます。実行時に使うSlack URLはAAPの `Slack Incoming Webhook` Credentialから読み込まれます。
 
 ### Phase 3: Satellite Content View準備
 
@@ -440,23 +379,11 @@ export AAP_TOKEN='your-aap-oauth-token'
 
 #### Errata検証のみ（verifyモード）
 
-既存のデモ環境に対して、パッケージ情報の再送信とErrata状態の検証のみを実行：
-
 ```bash
 ./setup-patch-demo.sh lightspeed.env verify
 ```
 
-**実施内容**:
-- 既存Content Viewとホスト割り当ての検証
-- katello-host-toolsの導入（未導入の場合）
-- パッケージ情報の強制アップロード
-- Errata Applicable/Installable検証（最大120秒待機）
-- Insights data送信
-
-**使用ケース**:
-- Step 14でInstallable=Yesの誤判定が発生した場合
-- katello-host-toolsが未導入だった場合
-- パッケージ情報とSatelliteの同期ずれを解消したい場合
+Content Viewの存在、ホストのRPM、ErrataのApplicable/Installable状態を調べます。パッケージ情報が古い場合の明示的な再送信手順は「Errata Installable誤判定」を参照してください。
 
 ### Phase 4: AAP Patch Workflow作成
 
@@ -510,7 +437,7 @@ env:
 export AAP_URL='https://ansible-1.example.com'
 export AAP_TOKEN='your-aap-oauth-token'
 
-./setup-eda-patch-workflow.py lightspeed.env
+./setup-eda-patch-workflow.py
 ```
 
 **実施内容**:
@@ -533,7 +460,7 @@ export AAP_TOKEN='your-aap-oauth-token'
 #### 4. Content View昇格Job作成
 
 ```bash
-./setup-content-view-promote.py lightspeed.env
+./setup-content-view-promote.py
 ```
 
 **実施内容**:
@@ -544,7 +471,7 @@ export AAP_TOKEN='your-aap-oauth-token'
 #### 5. デモリセットJob作成
 
 ```bash
-./setup-patch-demo-reset.py lightspeed.env
+./setup-patch-demo-reset.py
 ```
 
 **実施内容**:
@@ -642,36 +569,17 @@ export SATELLITE_PASSWORD='your-password'
 
 ## EDA Rulebook起動
 
-ansible-1にSSHログインして起動:
+統合セットアップでRulebookは起動済みです。Bastionに再接続して起動・確認する場合は、配置済みの `~/eda-demo/credentials.env` が自動で読み込まれます。
 
 ```bash
 ssh -p <PORT> <USER>@<ansible-1-host>
-
-# 環境変数設定
-export AAP_URL='https://your-aap-controller-url'
-export AAP_TOKEN='your-aap-oauth-token'
-export WEBHOOK_TOKEN='your-webhook-secret-token'
-
-# Rulebook起動
 cd ~/eda-demo
 ./manage-rulebook.sh start
-
-# 状態確認
+./manage-rulebook.sh check
 ./manage-rulebook.sh status
-# Status: RUNNING
-# Webhook: Listening on port 5000 ✓
-
-# ログ確認
-./manage-rulebook.sh logs
-# Ctrl+C で終了
-
-exit
 ```
 
-**注意事項**:
-- AAP_TOKENとWEBHOOK_TOKENは毎回設定必要
-- ansible-rulebook停止中のWebhookは受信されない（再送なし）
-- デモリセット時は手動停止が必要
+個別手順で認証情報ファイルを配置していない場合は、起動前に `AAP_URL`、`AAP_TOKEN`、`WEBHOOK_TOKEN` をSSHセッションの環境変数に設定してください。Rulebook停止中に送られたWebhookはこの構成では再送されません。デモリセット前はRulebookを停止します。
 
 ## デモ実行
 
@@ -681,7 +589,8 @@ exit
 ```bash
 # AAP UI: Job Template: RHEL-Vulnerability-Diff
 # Launch with Survey:
-#   - slack_incoming_webhook_url: <Slack Webhook URL>
+#   - 実行モード: detect
+#   - Slack通知実行: true
 ```
 
 2. **Slack確認**:
@@ -755,10 +664,8 @@ exit
 # 3. ansible-rulebook再起動
 ssh -p <PORT> <USER>@<ansible-1-host>
 cd ~/eda-demo
-export AAP_URL='https://your-aap-controller-url'
-export AAP_TOKEN='your-aap-oauth-token'
-export WEBHOOK_TOKEN='your-webhook-secret-token'
 ./manage-rulebook.sh start
+./manage-rulebook.sh check
 exit
 ```
 
@@ -832,10 +739,12 @@ ss -tlnp | grep 5000
 
 **対処**:
 ```bash
-# EDA_CONTROLLER_TOKEN環境変数が設定されているか確認
-echo $AAP_TOKEN
-# 未設定の場合は再度export
+ls -l ~/eda-demo/credentials.env
+cd ~/eda-demo
+./manage-rulebook.sh check
 ```
+
+統合セットアップで認証情報の配置が必要な場合は、MacからPhase 5を再実行します。個別手順では起動セッションに `AAP_TOKEN` が設定されているか、値を表示せずに確認します。
 
 ### Webhook未送信
 
@@ -878,15 +787,16 @@ echo $AAP_TOKEN
 
 ### セキュリティ
 
-- Tokenやパスワードはlightspeed.envに記載しない
-- 環境変数または対話入力で指定
-- .gitignoreで秘密情報を保護
-- ansible-rulebook logは600権限
+- 統合セットアップはToken、パスワード、Slack URLを非表示で取得し、Git対象外の環境別認証情報ファイルに保存します。
+- BastionのEDA認証情報ファイルとRulebookのログは `600` で作成します。
+- 途中でプロセスが強制終了し、次の実行時にロックが残っている場合は、同じ環境のセットアップが動いていないことを確認してから `rmdir .demo-local/rhdp/<RHDP_DOMAIN>/lock` で空のロックディレクトリを取り除きます。
 
 ### ファイル構成
 
 ```
 aapplaybooks/
+├── setup-demo.sh                 # Phase 0〜7の統合セットアップ
+├── restore-demo.sh               # AAP共通リソース復元と検証
 ├── requirements.txt              # Python依存ライブラリ
 ├── lightspeed.env                # RHDP環境設定（Git管理外）
 ├── bootstrap-ssh.sh              # SSH公開鍵登録

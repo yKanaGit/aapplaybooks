@@ -6,6 +6,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import ssl
 import subprocess
@@ -788,14 +789,88 @@ def verify_github(scm_url, branch, *, revision=None, playbooks=PLAYBOOKS):
     return commit_sha
 
 
-def prompt(settings):
-    def value(label, key):
-        return prompt_value(label, settings[key])
+def verify_demo(api):
+    """Check the integrated demo resources with Controller GET requests."""
+    def required(collection, name, **filters):
+        row = api.find(collection, name, name=name, **filters)
+        if row is None:
+            raise RestoreError(f"Missing {collection} resource: {name}")
+        return row
 
-    origin = aap_origin(prompt_value("新しい AAP URL", settings.get("aap_url", "")))
+    api.connect()
+    defaults = yaml.safe_load((HERE / "aap-config/demo-vars.yml").read_text())
+    project_spec = yaml.safe_load((ROOT / "aap-config/current-settings.yml").read_text())["project"]
+    resources = ROOT / "aap-resources"
+    specs = [yaml.safe_load(path.read_text()) for path in sorted((resources / "job-templates").glob("*.yml"))]
+    workflow = yaml.safe_load((resources / "workflows/rhel-patch-eda-workflow.yml").read_text())
+
+    org = required("organizations", defaults["demo_organization"])
+    scope = {"organization": object_id(org)}
+    project_id = object_id(required("projects", project_spec["name"], **scope))
+    project_path = f"projects/{project_id}/"
+    project = api.call(project_path, "RHEL-Patch-Demo project")
+    playbooks = api.call(project_path + "playbooks/", "RHEL-Patch-Demo playbooks")
+    if (project.get("status") != "successful" or project.get("scm_url") != defaults["demo_scm_url"]
+            or project.get("scm_branch") != project_spec["scm_branch"]
+            or not isinstance(playbooks, list) or any(spec["playbook"] not in playbooks for spec in specs)):
+        raise RestoreError("RHEL-Patch-Demo project is out of sync or missing demo playbooks")
+
+    inventory_ids = {name: object_id(required("inventories", name, **scope))
+                     for name in sorted({spec["inventory"] for spec in specs})}
+    credential_ids = {name: object_id(required("credentials", name, **scope))
+                      for name in sorted({name for spec in specs for name in spec["credentials"]})}
+    template_ids = {}
+    for spec in specs:
+        name = spec["name"]
+        row = required("job_templates", name, **scope)
+        template_id = template_ids[name] = object_id(row)
+        path = f"job_templates/{template_id}/"
+        if (row.get("project") != project_id or row.get("playbook") != spec["playbook"]
+                or row.get("inventory") != inventory_ids[spec["inventory"]]
+                or ("limit" in spec and row.get("limit") != spec["limit"])):
+            raise RestoreError(f"AAP job template settings differ: {name}")
+        credentials = {object_id(item) for item in api.rows(path + "credentials/", f"{name} credentials")}
+        if not {credential_ids[cred] for cred in spec["credentials"]} <= credentials:
+            raise RestoreError(f"Missing AAP job template credentials: {name}")
+        if spec.get("survey_enabled"):
+            survey = api.call(path + "survey_spec/", f"{name} survey")
+            expected = {question["variable"] for question in spec["survey_spec"]["spec"]}
+            if not row.get("survey_enabled") or {q.get("variable") for q in survey.get("spec", [])} != expected:
+                raise RestoreError(f"AAP survey is missing or incomplete: {name}")
+
+    wf = required("workflow_job_templates", workflow["name"], **scope)
+    if wf.get("ask_variables_on_launch") is not True:
+        raise RestoreError(f"{workflow['name']} must accept launch variables")
+    rows = api.rows(f"workflow_job_templates/{object_id(wf)}/workflow_nodes/", workflow["name"])
+    nodes = {node["identifier"]: node for node in rows}
+    if len(rows) != len(nodes) or set(nodes) != {spec["identifier"] for spec in workflow["nodes"]}:
+        raise RestoreError(f"{workflow['name']} workflow nodes differ from the definition")
+    for spec in workflow["nodes"]:
+        node = nodes[spec["identifier"]]
+        path = f"workflow_job_template_nodes/{object_id(node)}/"
+        expected = {object_id(nodes[child]) for child in spec.get("success_nodes", [])}
+        linked = {object_id(item) for item in api.rows(path + "success_nodes/", "Success links")}
+        if (node.get("unified_job_template") != template_ids[spec["unified_job_template"]]
+                or linked != expected or node.get("failure_nodes") or node.get("always_nodes")):
+            raise RestoreError(f"{workflow['name']} workflow node differs: {spec['identifier']}")
+    print("AAP project, job templates, credentials, surveys and EDA workflow verified")
+
+
+def prompt(settings):
+    origin = prompt_value("新しい AAP URL", settings.get("aap_url", ""))
     token = prompt_secret("復元用 AAP OAuth アクセストークン", "AAP_RESTORE_OAUTH_TOKEN")
+    return restore_config(origin, token, lambda label, key: prompt_value(label, settings[key]))
+
+
+def aap_credentials(origin, token):
+    origin = aap_origin(origin)
     if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token):
         raise RestoreError("AAP アクセストークンの形式を確認してください。")
+    return origin, token
+
+
+def restore_config(origin, token, value):
+    origin, token = aap_credentials(origin, token)
     organization = value("Organization", "demo_organization")
     inventory = value("RHEL Inventory 名", "demo_rhel_inventory")
     host = value("RHEL ホスト名", "demo_rhel_host")
@@ -894,16 +969,34 @@ def main():
     parser = argparse.ArgumentParser(prog="restore-demo.sh", description="AAP RHEL パッチデモを対話式で復元します。")
     parser.add_argument("--dry-run", action="store_true", help="接続と差分のみ確認します。")
     parser.add_argument("--save-config", action="store_true", help="確認後に非秘密設定をローカルへ保存します。")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--non-interactive", action="store_true",
+                       help="AAP_URL、AAP_TOKEN と RHDP の既定値を使い、復元計画を適用します。")
+    modes.add_argument("--verify-demo", action="store_true", help="Verify integrated demo resources using AAP GET requests.")
     args = parser.parse_args()
+    if (args.non_interactive or args.verify_demo) and args.save_config:
+        parser.error("--save-config requires interactive restore")
+    if args.verify_demo and args.dry_run:
+        parser.error("--verify-demo is already read-only")
     try:
         if sys.version_info < (3, 10):
             raise RestoreError("Python 3.10 以降が必要です。")
+        if args.verify_demo:
+            origin, token = aap_credentials(os.getenv("AAP_URL", ""), os.getenv("AAP_TOKEN", ""))
+            verify_demo(Controller(origin, token))
+            return 0
         defaults, definition = read_local()
-        local = load_config()
-        settings = {**defaults, "aap_url": local.get("aap_url", "")}
-        settings.update({key: local[field] for field, key in LOCAL_INPUTS.items() if local.get(field)})
-        config, token = prompt(settings)
-        status = run(args.dry_run, Controller(config.origin, token), config, defaults, definition)
+        if args.non_interactive:
+            config, token = restore_config(os.getenv("AAP_URL", ""), os.getenv("AAP_TOKEN", ""),
+                                           lambda _label, key: defaults[key])
+            confirm = lambda _message: "RESTORE"
+        else:
+            local = load_config()
+            settings = {**defaults, "aap_url": local.get("aap_url", "")}
+            settings.update({key: local[field] for field, key in LOCAL_INPUTS.items() if local.get(field)})
+            config, token = prompt(settings)
+            confirm = input
+        status = run(args.dry_run, Controller(config.origin, token), config, defaults, definition, confirm=confirm)
         if status == 0 and args.save_config:
             save_config({
                 "aap_url": config.origin,

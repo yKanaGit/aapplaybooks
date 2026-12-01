@@ -4,6 +4,7 @@ import base64
 import copy
 import io
 import json
+import os
 import sys
 import unittest
 from collections import defaultdict
@@ -38,6 +39,8 @@ class ControllerFixture:
         self.github_files = {}
         self.github_overrides = {}
         self.patches = []
+        self.project_playbooks = list(restore.PLAYBOOKS)
+        self.surveys = {}
 
     def open(self, request, timeout):
         method = request.get_method()
@@ -120,7 +123,11 @@ class ControllerFixture:
             return row
         relation = parts[2]
         if relation == "playbooks":
-            return list(restore.PLAYBOOKS)
+            return self.project_playbooks
+        if relation == "survey_spec":
+            return self.surveys[row["id"]]
+        if relation == "success_nodes":
+            return self.page([{"id": node} for node in row.get("success_nodes", [])])
         if relation == "workflow_nodes":
             return self.page([node for node in self.data["workflow_job_template_nodes"] if node["workflow_job_template"] == row["id"]])
         if relation == "hosts":
@@ -554,6 +561,64 @@ class RestoreTests(unittest.TestCase):
         with self.assertRaises(restore.RestoreError):
             self.api.post("job_templates/1/launch/", "test", {})
         self.assertEqual(self.fake.calls, [])
+
+    def test_noninteractive_mode_uses_rhdp_defaults_and_the_supplied_token(self):
+        with (
+            patch.object(sys, "argv", ["restore-demo.sh", "--non-interactive"]),
+            patch.dict(os.environ, {"AAP_URL": self.api.origin, "AAP_TOKEN": "synthetic-oauth-value"}),
+            patch.object(restore, "read_local", return_value=(self.defaults, self.definition)),
+            patch.object(restore, "load_config", side_effect=AssertionError("shared local state")),
+            patch.object(restore, "prompt", side_effect=AssertionError("unexpected prompt")),
+            patch.object(restore, "run", return_value=0) as run,
+        ):
+            self.assertEqual(restore.main(), 0)
+        dry_run, api, config, *_ = run.call_args.args
+        self.assertFalse(dry_run)
+        self.assertEqual((api.origin, api.token), (self.api.origin, "synthetic-oauth-value"))
+        self.assertEqual(config.host, self.defaults["demo_rhel_host"])
+        self.assertEqual(run.call_args.kwargs["confirm"]("plan"), "RESTORE")
+
+    def test_integrated_verifier_uses_gets_and_rejects_missing_workflow_link(self):
+        project = self.fake.create(["projects"], {
+            **self.definition["project"], "scm_url": self.defaults["demo_scm_url"], "organization": 1,
+        })
+        resources = restore.ROOT / "aap-resources"
+
+        def ensure(collection, name):
+            rows = self.fake.data[collection]
+            return next((row for row in rows if row["name"] == name), None) or self.fake.create(
+                [collection], {"name": name, "organization": 1})
+
+        jobs = {}
+        for path in (resources / "job-templates").glob("*.yml"):
+            spec = yaml.safe_load(path.read_text())
+            job = self.fake.create(["job_templates"], {
+                **spec, "project": project["id"], "inventory": ensure("inventories", spec["inventory"])["id"],
+            })
+            jobs[spec["name"]] = job["id"]
+            self.fake.project_playbooks.append(spec["playbook"])
+            self.fake.associations[f"job_templates/{job['id']}/credentials"] = [
+                ensure("credentials", name)["id"] for name in spec["credentials"]
+            ]
+            job["survey_enabled"] = spec.get("survey_enabled", False)
+            if job["survey_enabled"]:
+                self.fake.surveys[job["id"]] = spec["survey_spec"]
+
+        spec = yaml.safe_load((resources / "workflows/rhel-patch-eda-workflow.yml").read_text())
+        workflow = self.fake.create(["workflow_job_templates"], {**spec, "organization": 1})
+        nodes = {node["identifier"]: self.fake.create(["workflow_job_template_nodes"], {
+            "identifier": node["identifier"], "workflow_job_template": workflow["id"],
+            "unified_job_template": jobs[node["unified_job_template"]],
+        }) for node in spec["nodes"]}
+        for node in spec["nodes"]:
+            nodes[node["identifier"]]["success_nodes"] = [nodes[name]["id"] for name in node.get("success_nodes", [])]
+
+        with redirect_stdout(io.StringIO()):
+            restore.verify_demo(self.api)
+            nodes["apply"]["success_nodes"] = []
+            with self.assertRaisesRegex(restore.RestoreError, "workflow node differs: apply"):
+                restore.verify_demo(self.api)
+        self.assert_read_only()
 
 
 if __name__ == "__main__":

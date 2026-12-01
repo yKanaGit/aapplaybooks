@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
 
@@ -32,6 +33,7 @@ WEBHOOK_PORT = "5000"
 WEBHOOK_ENDPOINT_PATH = "/endpoint"
 DEFAULT_ORG_NAME = "Default Organization"
 DEFAULT_LOCATION_NAME = "Default Location"
+DEMO_CONTENT_VIEW = "RHEL7-Patch-Demo"
 
 
 class SatelliteWebhookSetup:
@@ -170,6 +172,38 @@ class SatelliteWebhookSetup:
         location_id = results[0]['id']
         print(f"  Location ID: {location_id}")
         return location_id
+
+    def verify_content_view_baseline(self, org_id):
+        """Check lifecycle placement and host assignments without submitting tasks."""
+        query = urllib.parse.urlencode({
+            "search": f'name="{DEMO_CONTENT_VIEW}"', "organization_id": org_id,
+        })
+        views = self._api_get(f"/katello/api/content_views?{query}").get("results", [])
+        if len(views) != 1 or views[0].get("name") != DEMO_CONTENT_VIEW:
+            sys.exit(f"Error: expected exactly one {DEMO_CONTENT_VIEW} Content View")
+        cv_id = views[0]["id"]
+        versions = self._api_get(f"/katello/api/content_views/{cv_id}/content_view_versions").get("results", [])
+        environment_versions = {}
+        for env in ("RHEL7_Dev", "RHEL7_QA", "RHEL7_Prod"):
+            matches = [item["id"] for item in versions if any(
+                entry.get("name") == env for entry in item.get("environments", [])
+            )]
+            if len(matches) != 1:
+                sys.exit(f"Error: expected one demo Content View version in {env}")
+            environment_versions[env] = matches[0]
+        if (environment_versions["RHEL7_QA"] != environment_versions["RHEL7_Prod"]
+                or environment_versions["RHEL7_Dev"] == environment_versions["RHEL7_Prod"]):
+            sys.exit("Error: QA and Prod must share the pre-demo version and Dev must have a distinct version")
+        for host, environment in (("node1.example.com", "RHEL7_QA"), ("node2.example.com", "RHEL7_Prod")):
+            search = urllib.parse.urlencode({"search": f'name="{host}"'})
+            rows = self._api_get(f"/api/v2/hosts?{search}").get("results", [])
+            if len(rows) != 1 or rows[0].get("name") != host:
+                sys.exit(f"Error: expected exactly one Satellite host named {host}")
+            facet = rows[0].get("content_facet_attributes") or {}
+            if ((facet.get("content_view") or {}).get("name") != DEMO_CONTENT_VIEW
+                    or (facet.get("lifecycle_environment") or {}).get("name") != environment):
+                sys.exit(f"Error: {host} must use {DEMO_CONTENT_VIEW} in {environment}")
+        print("Satellite Content View and host assignments verified")
 
     def get_webhook_template(self, name: str) -> Optional[Dict[str, Any]]:
         """Get Webhook Template by name"""
@@ -474,10 +508,6 @@ class SatelliteWebhookSetup:
     def verify_configuration(self, template_id: int, webhook_id: int,
                            template_body: str, org_id: int, location_id: int):
         """Verify Webhook Template and Webhook configuration"""
-        if self.dry_run:
-            print("\n[DRY-RUN] Skipping verification")
-            return
-
         print("\nVerifying configuration...")
 
         # Verify Webhook Template
@@ -489,7 +519,7 @@ class SatelliteWebhookSetup:
         self.verify_webhook_config(webhook_id, target_url, template_id, http_headers)
 
 
-def get_ansible1_ip(config_file: str, satellite_host: str) -> str:
+def get_ansible1_ip(config_file: str, satellite_host: str, *, read_only: bool = False) -> str:
     """Get ansible-1 internal IP address using routing information"""
     print("Detecting ansible-1 internal IP address...")
 
@@ -528,8 +558,10 @@ def get_ansible1_ip(config_file: str, satellite_host: str) -> str:
         '-o', 'BatchMode=yes',
         '-o', 'LogLevel=ERROR',
         f"{bastion_user}@{bastion_host}",
-        f"ip route get $(getent hosts {satellite_host} | awk '{{print $1}}' | head -1) 2>/dev/null | grep -oP 'src \\K[\\d.]+' || hostname -I | awk '{{print $1}}'"
+        f"ip -4 route get $(getent ahostsv4 {satellite_host} | awk 'NR==1 {{print $1}}') 2>/dev/null | grep -oP 'src \\K[\\d.]+'"
     ]
+    if read_only:
+        ssh_command[1:1] = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ControlPath=none"]
 
     try:
         result = subprocess.run(ssh_command, capture_output=True, text=True, timeout=30)
@@ -609,11 +641,15 @@ Environment Variables:
         'config',
         help='Configuration file (lightspeed.env)'
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         '--dry-run',
         action='store_true',
         help='Show what would be done without making changes'
     )
+    modes.add_argument("--lookup", action="store_true", help="Print Satellite organization and location IDs.")
+    modes.add_argument("--verify-baseline", action="store_true", help="Read-only demo Content View baseline check.")
+    modes.add_argument("--verify", action="store_true", help="Read-only Webhook configuration check.")
 
     args = parser.parse_args()
 
@@ -629,18 +665,34 @@ Environment Variables:
         satellite_username = input('Satellite username: ').strip()
     if not satellite_password:
         satellite_password = getpass.getpass('Satellite password: ')
-    if not webhook_token:
+    if not webhook_token and not (args.lookup or args.verify_baseline):
         webhook_token = getpass.getpass('Webhook Bearer token: ')
 
-    if not all([satellite_url, satellite_username, satellite_password, webhook_token]):
+    if not all([satellite_url, satellite_username, satellite_password]) or (
+        not webhook_token and not (args.lookup or args.verify_baseline)
+    ):
         print("Error: All credentials are required", file=sys.stderr)
         sys.exit(1)
 
-    # Get Satellite hostname for IP detection
-    satellite_host = satellite_url.replace('https://', '').replace('http://', '').split('/')[0]
+    if args.lookup or args.verify_baseline:
+        setup = SatelliteWebhookSetup(satellite_url, satellite_username, satellite_password, "", "", dry_run=True)
+        if args.lookup:
+            with redirect_stdout(sys.stderr):
+                org_id = setup.get_organization_id(DEFAULT_ORG_NAME)
+                location_id = setup.get_location_id(DEFAULT_LOCATION_NAME)
+            print(f"{org_id} {location_id}")
+        else:
+            setup.verify_content_view_baseline(setup.get_organization_id(DEFAULT_ORG_NAME))
+        return
+
+    # Resolve the route to the internal Satellite host from the Bastion.
+    satellite_host = os.getenv("SATELLITE_SSH_HOST") or urllib.parse.urlsplit(satellite_url).hostname
+    if (not satellite_host or not satellite_host[0].isalnum()
+            or not all(c.isascii() and (c.isalnum() or c in ".-") for c in satellite_host)):
+        sys.exit("Error: Invalid Satellite hostname")
 
     # Get ansible-1 internal IP
-    ansible1_ip = get_ansible1_ip(args.config, satellite_host)
+    ansible1_ip = get_ansible1_ip(args.config, satellite_host, read_only=args.verify)
 
     # Load Webhook Template
     script_dir = Path(__file__).parent
@@ -661,12 +713,20 @@ Environment Variables:
         password=satellite_password,
         webhook_token=webhook_token,
         ansible1_ip=ansible1_ip,
-        dry_run=args.dry_run
+        dry_run=args.dry_run or args.verify
     )
 
     # Get Organization and Location IDs
     org_id = setup.get_organization_id(DEFAULT_ORG_NAME)
     location_id = setup.get_location_id(DEFAULT_LOCATION_NAME)
+
+    if args.verify:
+        template = setup.get_webhook_template(WEBHOOK_TEMPLATE_NAME)
+        webhook = setup.get_webhook(WEBHOOK_NAME)
+        if not template or not webhook:
+            sys.exit("Error: Satellite Webhook or template is missing")
+        setup.verify_configuration(template["id"], webhook["id"], template_body, org_id, location_id)
+        return
 
     # Create or update Webhook Template
     template_id = setup.create_or_update_webhook_template(template_body, org_id, location_id)

@@ -2,6 +2,7 @@
 # Lightspeed on-premises Simple Setup for RHDP
 # Based on verified manual procedures from docs/lightspeed-setup.md
 
+set +x
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,7 +20,7 @@ Simple Lightspeed on-premises setup for RHDP environments.
 
 Arguments:
   CONFIG_FILE    Configuration file (default: lightspeed.env)
-  MODE           Operation mode: setup|hosts|precheck (default: setup)
+  MODE           Operation mode: setup|hosts|precheck|verify (default: setup)
 
 Examples:
   # Precheck only (SSH, sudo, Satellite version, resources)
@@ -116,13 +117,18 @@ ssh_exec() {
     local target_user="$1"
     local target_host="$2"
     local command="$3"
+    local read_only_options=
+    if [[ "${MODE}" == verify ]]; then
+        read_only_options='-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ControlPath=none'
+    fi
 
     ssh -p "${BASTION_PORT}" \
         -o BatchMode=yes \
         -o LogLevel=ERROR \
+        ${read_only_options} \
         "${BASTION_USER}@${BASTION_HOST}" \
         bash -s <<EOF
-ssh -o BatchMode=yes -o LogLevel=ERROR "${target_user}@${target_host}" 'sudo -n bash -s' <<'REMOTE_END'
+ssh -o BatchMode=yes -o LogLevel=ERROR ${read_only_options} "${target_user}@${target_host}" 'sudo -n bash -s' <<'REMOTE_END'
 ${command}
 REMOTE_END
 EOF
@@ -193,8 +199,8 @@ if [[ "${MODE}" == "precheck" ]]; then
 fi
 
 # === HOSTS MODE ===
-if [[ "${MODE}" == "hosts" ]]; then
-    echo "=== Lightspeed Hosts-only Setup ===" >&2
+if [[ "${MODE}" == hosts || "${MODE}" == verify ]]; then
+    echo "=== Verify Lightspeed and VMaaS sync ===" >&2
     echo "Verifying Lightspeed installation and vulnerability data sync..." >&2
     echo "" >&2
 
@@ -205,7 +211,7 @@ if [[ "${MODE}" == "hosts" ]]; then
     ")
     iop_status=$(echo "${iop_status}" | tr -d ' ')
 
-    if [[ "${iop_status}" -lt 7 ]]; then
+    if [[ ! "${iop_status}" =~ ^[0-9]+$ || "${iop_status}" -lt 7 ]]; then
         echo "✗ Lightspeed is not fully installed (found ${iop_status} containers, expected >= 7)" >&2
         echo "Run with 'setup' mode first to install Lightspeed" >&2
         exit 1
@@ -264,7 +270,8 @@ if [[ "${MODE}" == "hosts" ]]; then
     has_finished=$(echo "${sync_results}" | sed 's/.*FIN:\([0-9]*\)/\1/')
 
     # Validate sync completion
-    if [[ "${cve_count}" == "0" ]] || [[ "${has_metadata}" == "0" ]] || [[ "${has_finished}" == "0" ]]; then
+    if [[ ! "${cve_count}" =~ ^[1-9][0-9]*$ || ! "${has_metadata}" =~ ^[1-9][0-9]*$ ||
+          ! "${has_finished}" =~ ^[1-9][0-9]*$ ]]; then
         echo "✗ Sync completion validation failed" >&2
         echo "CVEs: ${cve_count}, Metadata: ${has_metadata}, Finished: ${has_finished}" >&2
         echo "Run with 'setup' mode first to sync vulnerability data" >&2
@@ -277,12 +284,22 @@ if [[ "${MODE}" == "hosts" ]]; then
     echo "  - Last execution: ${last_exec}" >&2
     echo "" >&2
 
-    # Jump to Phase 5
+    if [[ "${MODE}" == verify ]]; then
+        for host in ${INSIGHTS_INSTALL_HOSTS}; do
+            ssh_exec "${INSIGHTS_SSH_USER}" "${host}" 'rpm -q insights-client'
+        done
+        for host in ${INSIGHTS_REGISTER_HOSTS}; do
+            ssh_exec "${INSIGHTS_SSH_USER}" "${host}" \
+                'test -f /etc/insights-client/.registered && test ! -f /etc/insights-client/.unregistered' ||
+                { echo "✗ Insights registration missing on ${host}" >&2; exit 1; }
+        done
+        exit 0
+    fi
 fi
 
 # === SETUP MODE ===
 if [[ "${MODE}" != "setup" ]] && [[ "${MODE}" != "hosts" ]]; then
-    echo "Error: Invalid mode '${MODE}'. Use 'setup', 'hosts', or 'precheck'" >&2
+    echo "Error: Invalid mode '${MODE}'. Use 'setup', 'hosts', 'precheck', or 'verify'" >&2
     exit 1
 fi
 
@@ -361,25 +378,26 @@ else
     echo "Registry authentication required" >&2
     echo "Please enter your Red Hat Registry credentials" >&2
 
-    # Prompt for credentials (not logged)
-    read -r -p "Username: " rh_username
-    read -r -s -p "Password: " rh_password
-    echo "" >&2
+    rh_username="${REGISTRY_USERNAME:-}"
+    rh_password="${REGISTRY_PASSWORD:-}"
+    if [[ -z "${rh_username}" || -z "${rh_password}" ]]; then
+        if [[ "${LIGHTSPEED_NONINTERACTIVE:-}" == 1 ]]; then
+            echo "Error: supply Red Hat Registry credentials during setup or preconfigure registry authentication." >&2
+            exit 1
+        fi
+        read -r -p "Username: " rh_username
+        IFS= read -r -s -p "Password: " rh_password
+        echo "" >&2
+    fi
 
     # Login on Satellite using stdin to avoid password in command line
-    ssh -p "${BASTION_PORT}" \
-        -o BatchMode=yes \
-        -o LogLevel=ERROR \
-        "${BASTION_USER}@${BASTION_HOST}" \
-        bash -s <<EOF
-ssh -o BatchMode=yes -o LogLevel=ERROR "${SATELLITE_USER}@${SATELLITE_HOST}" 'sudo -n bash -s' <<'REMOTE_END'
+    if ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+set -euo pipefail
+umask 077
 mkdir -p /etc/foreman
-echo '${rh_password}' | podman login --authfile /etc/foreman/registry-auth.json --username '${rh_username}' --password-stdin registry.redhat.io
+printf '%s\\n' $(printf '%q' "${rh_password}") | podman login --authfile /etc/foreman/registry-auth.json --username $(printf '%q' "${rh_username}") --password-stdin registry.redhat.io 2>/dev/null
 chmod 600 /etc/foreman/registry-auth.json
-REMOTE_END
-EOF
-
-    if [[ $? -eq 0 ]]; then
+"; then
         echo "✓ Registry authentication configured" >&2
     else
         echo "✗ Registry authentication failed" >&2
@@ -693,14 +711,14 @@ for host in ${INSIGHTS_INSTALL_HOSTS}; do
     # Step 1: Check SSH connectivity and sudo
     echo "Checking SSH connection to ${host}..." >&2
     if ! ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "echo 'SSH OK'" >/dev/null 2>&1; then
-        echo "✗ Failed to connect to ${host}, skipping" >&2
-        continue
+        echo "✗ Failed to connect to ${host}" >&2
+        exit 1
     fi
     echo "✓ SSH connection OK" >&2
 
     if ! ssh_exec "${INSIGHTS_SSH_USER}" "${host}" "id -u" | grep -q "^0$"; then
-        echo "✗ sudo permission failed on ${host}, skipping" >&2
-        continue
+        echo "✗ sudo permission failed on ${host}" >&2
+        exit 1
     fi
     echo "✓ sudo permission OK" >&2
 

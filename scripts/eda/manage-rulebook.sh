@@ -2,7 +2,9 @@
 # ansible-rulebook Management Script
 # Manages ansible-rulebook process on ansible-1
 
+set +x
 set -euo pipefail
+umask 077
 
 # EDA environment settings
 EDA_DIR="${HOME}/eda-demo"
@@ -11,6 +13,7 @@ EDA_COLLECTIONS="${EDA_DIR}/collections"
 EDA_RULEBOOK="${EDA_DIR}/satellite-promote.yml"
 EDA_LOGFILE="${EDA_DIR}/ansible-rulebook.log"
 EDA_PIDFILE="${EDA_DIR}/ansible-rulebook.pid"
+EDA_CREDENTIALS="${EDA_DIR}/credentials.env"
 EDA_PORT="5000"
 
 # Detect JAVA_HOME for Java 17
@@ -43,9 +46,11 @@ Commands:
   stop        Stop ansible-rulebook
   restart     Restart ansible-rulebook
   status      Show ansible-rulebook status
+  check       Require the Rulebook process to own its listening port
   logs        Show ansible-rulebook logs (tail -f)
 
-Environment Variables (required for start):
+Credentials are loaded from ~/eda-demo/credentials.env when present.
+For a manual deployment, set the following environment variables:
   AAP_URL          AAP Controller URL (e.g., https://ansible-1.example.com)
   AAP_TOKEN        AAP OAuth access token
   WEBHOOK_TOKEN    Webhook Bearer token for authentication
@@ -83,22 +88,9 @@ is_running() {
         local pid
         pid=$(cat "${EDA_PIDFILE}")
 
-        # Check if process exists
-        if ! ps -p "${pid}" >/dev/null 2>&1; then
-            # Stale PID file
-            rm -f "${EDA_PIDFILE}"
-            return 1
-        fi
-
-        # Verify it's our ansible-rulebook process
-        # Check command line for rulebook file
-        if ps -p "${pid}" -o args= | grep -q "satellite-promote"; then
-            return 0
-        else
-            # PID reused by different process
-            rm -f "${EDA_PIDFILE}"
-            return 1
-        fi
+        [[ "${pid}" =~ ^[1-9][0-9]*$ ]] &&
+            ps -p "${pid}" -o args= | grep -F "ansible-rulebook" | grep -F -- "${EDA_RULEBOOK}" >/dev/null
+        return $?
     fi
     return 1
 }
@@ -114,24 +106,32 @@ get_pid() {
 
 # Check if port is in use
 is_port_in_use() {
-    local port="$1"
-    if ss -tln 2>/dev/null | grep -q ":${port}\s"; then
-        return 0
-    elif netstat -tln 2>/dev/null | grep -q ":${port}\s"; then
-        return 0
-    else
+    local listeners
+    listeners=$(ss -H -ltn "sport = :$1") || return 1
+    [[ -n "${listeners}" ]]
+}
+
+owns_listening_port() {
+    local pid="$1" listeners
+    listeners=$(ss -H -ltnp "sport = :${EDA_PORT}") || return 1
+    [[ "${listeners}" == *"pid=${pid},"* ]]
+}
+
+check_rulebook() {
+    if ! is_running || ! owns_listening_port "$(get_pid)"; then
+        echo "Error: ansible-rulebook is not listening on port ${EDA_PORT}" >&2
         return 1
     fi
+    echo "ansible-rulebook is listening on port ${EDA_PORT}"
 }
 
 # Start ansible-rulebook
 start_rulebook() {
     echo "Starting ansible-rulebook..."
 
-    # Check if already running
     if is_running; then
-        echo "Error: ansible-rulebook is already running (PID: $(get_pid))" >&2
-        exit 1
+        check_rulebook
+        return
     fi
 
     # Check if port is already in use
@@ -142,6 +142,14 @@ start_rulebook() {
     fi
 
     # Validate environment variables
+    if [[ -e "${EDA_CREDENTIALS}" || -L "${EDA_CREDENTIALS}" ]]; then
+        if [[ ! -f "${EDA_CREDENTIALS}" || -L "${EDA_CREDENTIALS}" || ! -O "${EDA_CREDENTIALS}" ||
+            "$(stat -c '%a' "${EDA_CREDENTIALS}")" != 600 ]]; then
+            echo "Error: EDA credentials file must have owner-only 600 permissions" >&2
+            exit 1
+        fi
+        source "${EDA_CREDENTIALS}"
+    fi
     if [[ -z "${AAP_URL:-}" ]]; then
         echo "Error: AAP_URL environment variable not set" >&2
         echo "Example: export AAP_URL='https://ansible-1.example.com'" >&2
@@ -171,6 +179,12 @@ start_rulebook() {
         echo "Run setup-eda-rulebook.sh first" >&2
         exit 1
     fi
+    if [[ -L "${EDA_LOGFILE}" || -L "${EDA_PIDFILE}" ]]; then
+        echo "Error: EDA log and PID paths must be regular files" >&2
+        exit 1
+    fi
+    touch "${EDA_LOGFILE}"
+    chmod 600 "${EDA_LOGFILE}"
 
     # Set environment variables for ansible-rulebook
     export ANSIBLE_COLLECTIONS_PATH="${EDA_COLLECTIONS}"
@@ -197,14 +211,10 @@ start_rulebook() {
         --env-vars webhook_token \
         --controller-url "${AAP_URL}" \
         --controller-ssl-verify no \
-        --verbose \
-        > "${EDA_LOGFILE}" 2>&1 &
+        </dev/null > "${EDA_LOGFILE}" 2>&1 &
 
     local pid=$!
     echo "${pid}" > "${EDA_PIDFILE}"
-
-    # Set restrictive permissions on log file
-    chmod 600 "${EDA_LOGFILE}"
 
     # Wait for startup and verify
     echo "Waiting for ansible-rulebook to start..."
@@ -220,34 +230,18 @@ start_rulebook() {
         if ! is_running; then
             echo "Error: ansible-rulebook failed to start" >&2
             echo "Check log file: ${EDA_LOGFILE}" >&2
-            if [[ -f "${EDA_LOGFILE}" ]]; then
-                echo "" >&2
-                echo "Last 20 lines of log:" >&2
-                tail -20 "${EDA_LOGFILE}" >&2
-            fi
             exit 1
         fi
 
-        # Check if port is listening
-        if is_port_in_use "${EDA_PORT}"; then
-            # Verify it's our process listening
-            if command -v lsof >/dev/null 2>&1; then
-                if lsof -i ":${EDA_PORT}" -sTCP:LISTEN 2>/dev/null | grep -q "${pid}"; then
-                    started=true
-                    break
-                fi
-            else
-                # lsof not available, assume it's our process
-                started=true
-                break
-            fi
+        if owns_listening_port "${pid}"; then
+            started=true
+            break
         fi
     done
 
     if ! ${started}; then
-        echo "Warning: Webhook port ${EDA_PORT} not listening after ${max_wait} seconds" >&2
-        echo "Process is running but may still be initializing" >&2
-        echo "Check status with: $(basename "$0") status" >&2
+        echo "Error: Webhook port ${EDA_PORT} not listening after ${max_wait} seconds" >&2
+        exit 1
     else
         echo "✓ ansible-rulebook started successfully (PID: ${pid})"
         echo "✓ Webhook listening on port ${EDA_PORT}"
@@ -316,18 +310,8 @@ show_status() {
         echo "Uptime: $(ps -p "${pid}" -o etime= | xargs)"
         echo ""
 
-        # Check port
-        if is_port_in_use "${EDA_PORT}"; then
+        if owns_listening_port "${pid}"; then
             echo "Webhook: Listening on port ${EDA_PORT} ✓"
-
-            # Show which process owns the port
-            if command -v lsof >/dev/null 2>&1; then
-                local port_owner
-                port_owner=$(lsof -i ":${EDA_PORT}" -sTCP:LISTEN 2>/dev/null | tail -1 | awk '{print $2}' || echo "")
-                if [[ -n "${port_owner}" ]] && [[ "${port_owner}" != "${pid}" ]]; then
-                    echo "  ⚠ Warning: Port ${EDA_PORT} is owned by PID ${port_owner}, not ${pid}"
-                fi
-            fi
         else
             echo "Webhook: NOT listening on port ${EDA_PORT} ✗"
         fi
@@ -346,11 +330,6 @@ show_status() {
     echo "  JAVA_HOME: ${JAVA_HOME:-not set}"
     echo "  ANSIBLE_COLLECTIONS_PATH: ${ANSIBLE_COLLECTIONS_PATH:-not set}"
 
-    if [[ -f "${EDA_LOGFILE}" ]]; then
-        echo ""
-        echo "Recent log entries (last 10 lines):"
-        tail -n 10 "${EDA_LOGFILE}" 2>/dev/null || echo "  (unable to read log file)"
-    fi
 }
 
 # Show logs
@@ -388,6 +367,9 @@ case "${COMMAND}" in
         ;;
     status)
         show_status
+        ;;
+    check)
+        check_rulebook
         ;;
     logs)
         show_logs

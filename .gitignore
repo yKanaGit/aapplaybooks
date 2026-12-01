@@ -8,6 +8,7 @@ __pycache__/
 *.token
 *.sqlite*
 lightspeed.env
+lightspeed.env.backup.*
 lightspeed.log
 lightspeed-*.log
 lightspeed-report.json
@@ -25,3 +26,7 @@ eda.env
 eda-*.log
 .eda-env
 .credentials.env
+.eda-credentials*.env
+.setup-phase*
+.logs/
+.test-output/

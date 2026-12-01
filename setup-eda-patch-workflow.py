@@ -348,29 +348,22 @@ def setup_workflow(controller, dry_run):
             if node_def["identifier"] not in existing_node_map:
                 missing_nodes.append(node_def)
 
-        # Check for missing links
+        # Query the relation itself. API list representations may omit success_nodes.
         missing_links = []
         for node_def in workflow_def["nodes"]:
-            if "success_nodes" in node_def and node_def["identifier"] in existing_node_map:
-                parent_node = existing_node_map[node_def["identifier"]]
-                success_nodes = parent_node.get("success_nodes", [])
-
-                # Handle both integer ID array and dictionary array formats
-                if success_nodes:
-                    if isinstance(success_nodes[0], int):
-                        # Integer ID format: [1, 2, 3]
-                        existing_success_node_ids = set(success_nodes)
-                    else:
-                        # Dictionary format: [{"id": 1, ...}, {"id": 2, ...}]
-                        existing_success_node_ids = {sn["id"] for sn in success_nodes}
-                else:
-                    existing_success_node_ids = set()
-
-                for child_identifier in node_def["success_nodes"]:
-                    if child_identifier in existing_node_map:
-                        child_node_id = existing_node_map[child_identifier]["id"]
-                        if child_node_id not in existing_success_node_ids:
-                            missing_links.append((node_def["identifier"], child_identifier))
+            parent = existing_node_map.get(node_def["identifier"])
+            if parent is None:
+                continue
+            linked = controller.rows(f"workflow_job_template_nodes/{parent['id']}/success_nodes/",
+                                     f"Read success links for {node_def['identifier']}")
+            linked_ids = {node["id"] for node in linked}
+            for child_identifier in node_def.get("success_nodes", []):
+                child = existing_node_map.get(child_identifier)
+                if child is None or child["id"] not in linked_ids:
+                    missing_links.append((node_def["identifier"], child_identifier))
+        for node_def in missing_nodes:
+            missing_links.extend((node_def["identifier"], child)
+                                 for child in node_def.get("success_nodes", []))
 
         if missing_nodes or missing_links:
             if dry_run:

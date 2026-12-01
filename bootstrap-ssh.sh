@@ -3,7 +3,15 @@
 # This script adds your SSH public key to a remote host's authorized_keys
 # even when authorized_keys is set to mode 400 (read-only)
 
+set +x
 set -euo pipefail
+
+# OpenSSH invokes this entry point only for the password collected by setup-demo.sh.
+if [[ "${DEMO_SSH_ASKPASS:-}" == 1 ]]; then
+    [[ "${1:-}" == *[Pp]assword:* ]] || exit 1
+    printf '%s\n' "${DEMO_SSH_PASSWORD}"
+    exit 0
+fi
 
 # Usage
 show_usage() {
@@ -125,11 +133,19 @@ ESCAPED_PUBLIC_KEY=$(printf '%q' "${PUBLIC_KEY}")
 
 # Execute remote script via SSH (password will be prompted)
 echo "Connecting to remote host (password required)..."
-echo "Note: You will be prompted for the password by SSH"
+if [[ -n "${DEMO_SSH_PASSWORD:-}" ]]; then
+    ssh_options=(-o StrictHostKeyChecking=yes -o NumberOfPasswordPrompts=1 \
+        -o PreferredAuthentications=password,keyboard-interactive)
+    export SSH_ASKPASS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bootstrap-ssh.sh"
+    export SSH_ASKPASS_REQUIRE=force DEMO_SSH_ASKPASS=1
+else
+    ssh_options=()
+    echo "Note: You will be prompted for the password by SSH"
+fi
 echo ""
 
 # Remote script with embedded public key
-if ssh -p "${SSH_PORT}" "${REMOTE_USER_HOST}" "bash -s" <<EOF
+if ssh ${ssh_options[@]+"${ssh_options[@]}"} -p "${SSH_PORT}" "${REMOTE_USER_HOST}" "bash -s" <<EOF
 set -euo pipefail
 
 PUBLIC_KEY=${ESCAPED_PUBLIC_KEY}

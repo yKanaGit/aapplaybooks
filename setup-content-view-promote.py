@@ -294,7 +294,9 @@ def setup_job_template(controller, dry_run):
                     survey_needs_update = True
 
         # Perform updates
-        if needs_update or survey_needs_update:
+        survey_needs_enable = bool(survey_spec and template_def.get("survey_enabled")
+                                   and not template_detail.get("survey_enabled"))
+        if needs_update or survey_needs_update or survey_needs_enable:
             if dry_run:
                 print(f"  [UPDATE] {template_name} (exists, ID: {template_id})")
                 for update in updates:
