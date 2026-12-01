@@ -24,14 +24,17 @@ CONFIG_FILE="${1:-${SCRIPT_DIR}/lightspeed.env}"
 MODE="${2:-setup}"
 
 # Validate mode
-if [[ "${MODE}" != "setup" ]] && [[ "${MODE}" != "dry-run" ]]; then
-    echo "Error: Invalid mode '${MODE}'. Use 'setup' or 'dry-run'" >&2
+if [[ "${MODE}" != "setup" ]] && [[ "${MODE}" != "dry-run" ]] && [[ "${MODE}" != "verify" ]]; then
+    echo "Error: Invalid mode '${MODE}'. Use 'setup', 'dry-run', or 'verify'" >&2
     exit 1
 fi
 
 DRY_RUN=false
+VERIFY_MODE=false
 if [[ "${MODE}" == "dry-run" ]]; then
     DRY_RUN=true
+elif [[ "${MODE}" == "verify" ]]; then
+    VERIFY_MODE=true
 fi
 
 # Demo constants
@@ -49,24 +52,37 @@ NODE2_FQDN="node2.example.com"
 # Usage
 if [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
     cat <<EOF
-Usage: $(basename "$0") [CONFIG_FILE] [dry-run]
+Usage: $(basename "$0") [CONFIG_FILE] [MODE]
 
-Setup Satellite patch demo environment (new RHDP environment only).
+Setup Satellite patch demo environment.
 
 Arguments:
   CONFIG_FILE    Configuration file (default: lightspeed.env)
+  MODE           Operation mode: setup (default), dry-run, or verify
+
+Modes:
+  setup          Create new demo environment (new RHDP environment only)
   dry-run        Show planned operations without making changes
+  verify         Verify existing demo environment and re-sync package info
 
 Examples:
+  ./$(basename "$0") lightspeed.env setup
   ./$(basename "$0") lightspeed.env dry-run
-  ./$(basename "$0")
+  ./$(basename "$0") lightspeed.env verify
 
-Scope:
+Setup mode scope:
   - Create RHEL7-Patch-Demo Content View
   - Pre-patch (RHSA excluded) → Dev/QA/Prod
   - Post-patch (RHSA included) → Dev only
   - node1 → QA, node2 → Prod (for future demo)
   - EDA/AAP integration: out of scope
+
+Verify mode scope:
+  - Verify existing Content View and host assignments
+  - Install/verify katello-host-tools
+  - Upload package information to Satellite
+  - Verify RHSA Applicable/Installable status
+  - Send Insights data
 
 EOF
     exit 0
@@ -183,18 +199,39 @@ if [[ -z "${ORG_ID}" ]] || [[ "${ORG_ID}" == "null" ]]; then
 fi
 echo "✓ Organization '${ORGANIZATION}' (ID: ${ORG_ID})" >&2
 
-echo "Checking RHEL7-Patch-Demo existence..." >&2
-existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
-if has_json_elements "${existing_cv}"; then
-    # Verify exact name match to avoid false positives from partial matches
-    cv_name=$(echo "${existing_cv}" | jq -r '.[0].Name // empty')
-    if [[ "${cv_name}" == "${DEMO_CV_NAME}" ]]; then
-        echo "✗ Content View '${DEMO_CV_NAME}' already exists" >&2
-        echo "  For new environment only. Delete manually if needed." >&2
+if ! ${VERIFY_MODE}; then
+    echo "Checking RHEL7-Patch-Demo existence..." >&2
+    existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
+    if has_json_elements "${existing_cv}"; then
+        # Verify exact name match to avoid false positives from partial matches
+        cv_name=$(echo "${existing_cv}" | jq -r '.[0].Name // empty')
+        if [[ "${cv_name}" == "${DEMO_CV_NAME}" ]]; then
+            echo "✗ Content View '${DEMO_CV_NAME}' already exists" >&2
+            echo "  For new environment only. Delete manually if needed." >&2
+            exit 1
+        fi
+    fi
+    echo "✓ ${DEMO_CV_NAME} does not exist (OK for new setup)" >&2
+else
+    echo "Checking RHEL7-Patch-Demo existence..." >&2
+    existing_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${DEMO_CV_NAME}\"'")
+    if ! has_json_elements "${existing_cv}"; then
+        echo "✗ Content View '${DEMO_CV_NAME}' not found (verify mode requires existing demo environment)" >&2
         exit 1
     fi
+    # Verify exact name match
+    cv_name=$(echo "${existing_cv}" | jq -r '.[0].Name // empty')
+    if [[ "${cv_name}" != "${DEMO_CV_NAME}" ]]; then
+        echo "✗ Content View name mismatch: expected '${DEMO_CV_NAME}', got '${cv_name}'" >&2
+        exit 1
+    fi
+    DEMO_CV_ID=$(echo "${existing_cv}" | jq -r '.[0]."Content View ID"')
+    if [[ -z "${DEMO_CV_ID}" ]] || [[ "${DEMO_CV_ID}" == "null" ]]; then
+        echo "✗ Failed to get Content View ID for ${DEMO_CV_NAME}" >&2
+        exit 1
+    fi
+    echo "✓ ${DEMO_CV_NAME} exists (ID: ${DEMO_CV_ID})" >&2
 fi
-echo "✓ ${DEMO_CV_NAME} does not exist (OK for new setup)" >&2
 
 echo "Checking source Content View: ${SOURCE_CV_NAME}..." >&2
 source_cv=$(hammer_json "content-view list --organization '${ORGANIZATION}' --search 'name = \"${SOURCE_CV_NAME}\"'")
@@ -387,8 +424,10 @@ EOF
     exit 0
 fi
 
-# Step 2: Get repositories from source CV
-echo "=== Step 2: Get repositories ===" >&2
+if ! ${VERIFY_MODE}; then
+    # Setup mode: Create new demo environment
+    # Step 2: Get repositories from source CV
+    echo "=== Step 2: Get repositories ===" >&2
 source_repos=$(hammer_json "repository list --organization '${ORGANIZATION}' --content-view '${SOURCE_CV_NAME}'")
 repo_ids=$(echo "${source_repos}" | jq -r '.[].Id' | tr '\n' ',' | sed 's/,$//')
 repo_count=$(echo "${source_repos}" | jq '. | length')
@@ -534,8 +573,34 @@ for host in node1 node2; do
 done
 echo "" >&2
 
-# Step 10: Delete filter
-echo "=== Step 10: Delete Erratum filter ===" >&2
+fi  # End of setup mode Steps 2-9
+
+# Step 9a: Install katello-host-tools and upload package information
+# This step runs in both setup and verify modes
+echo "=== Step 9a: Setup katello-host-tools ===" >&2
+for host in node1 node2; do
+    echo "Checking katello-host-tools on ${host}..." >&2
+
+    # Check if katello-host-tools is installed
+    if ssh_exec "${SSH_USER}" "${host}" "rpm -q katello-host-tools" >/dev/null 2>&1; then
+        echo "✓ katello-host-tools already installed on ${host}" >&2
+    else
+        echo "Installing katello-host-tools on ${host}..." >&2
+        ssh_exec "${SSH_USER}" "${host}" "yum install -y katello-host-tools" >/dev/null
+        echo "✓ Installed katello-host-tools on ${host}" >&2
+    fi
+
+    # Upload repository and package information to Satellite
+    echo "Uploading package information from ${host}..." >&2
+    ssh_exec "${SSH_USER}" "${host}" "katello-enabled-repos-upload --force && katello-package-upload --force" >/dev/null
+    echo "✓ Uploaded package information from ${host}" >&2
+done
+echo "" >&2
+
+if ! ${VERIFY_MODE}; then
+    # Setup mode: Continue with Steps 10-13
+    # Step 10: Delete filter
+    echo "=== Step 10: Delete Erratum filter ===" >&2
 hammer_exec "content-view filter delete --organization '${ORGANIZATION}' --name '${FILTER_NAME}' --content-view '${DEMO_CV_NAME}'" >/dev/null
 echo "✓ Deleted filter ${FILTER_NAME}" >&2
 echo "" >&2
@@ -607,8 +672,12 @@ echo "✓ Promoted to RHEL7_Dev" >&2
 echo "  (QA and Prod remain on pre-patch version)" >&2
 echo "" >&2
 
+fi  # End of setup mode Steps 10-13
+
 # Step 14: Verify Applicable/Installable
+# This step runs in both setup and verify modes
 echo "=== Step 14: Verify RHSA Applicable/Installable ===" >&2
+echo "Note: Waiting up to 120 seconds for Satellite to reflect package information..." >&2
 for host in ${NODE1_FQDN} ${NODE2_FQDN}; do
     host_data=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${host}'")
     host_id=$(echo "${host_data}" | jq -r '.[0].Id')
@@ -617,41 +686,69 @@ for host in ${NODE1_FQDN} ${NODE2_FQDN}; do
         exit 1
     fi
 
-    # Applicable (restrict-applicable=true, restrict-installable=false)
-    applicable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-applicable true --errata-restrict-installable false --search 'errata_id = ${TARGET_RHSA}'")
+    # Retry logic: max 120 seconds, 10 second intervals
+    max_wait=120
+    interval=10
+    elapsed=0
+    verification_passed=false
 
-    # Installable (restrict-installable=true)
-    installable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-installable true --search 'errata_id = ${TARGET_RHSA}'")
+    echo "Checking ${host}..." >&2
+    while [[ ${elapsed} -lt ${max_wait} ]]; do
+        # Applicable (restrict-applicable=true, restrict-installable=false)
+        applicable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-applicable true --errata-restrict-installable false --search 'errata_id = ${TARGET_RHSA}'")
 
-    # Validate JSON responses
-    if ! echo "${applicable}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
-        echo "✗ ${host}: Failed to get applicable errata" >&2
-        echo "Response: ${applicable}" >&2
-        exit 1
-    fi
+        # Installable (restrict-installable=true)
+        installable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-installable true --search 'errata_id = ${TARGET_RHSA}'")
 
-    if ! echo "${installable}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
-        echo "✗ ${host}: Failed to get installable errata" >&2
-        echo "Response: ${installable}" >&2
-        exit 1
-    fi
+        # Validate JSON responses
+        if ! echo "${applicable}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
+            echo "✗ ${host}: Failed to get applicable errata" >&2
+            echo "Response: ${applicable}" >&2
+            exit 1
+        fi
 
-    # Verify RHSA is applicable
-    if is_empty_json_array "${applicable}"; then
-        echo "✗ ${host}: ${TARGET_RHSA} not Applicable (empty array)" >&2
-        exit 1
-    fi
+        if ! echo "${installable}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
+            echo "✗ ${host}: Failed to get installable errata" >&2
+            echo "Response: ${installable}" >&2
+            exit 1
+        fi
 
-    # Verify RHSA matches expected ID
-    errata_id=$(echo "${applicable}" | jq -r '.[0]."Errata ID"')
-    if [[ "${errata_id}" != "${TARGET_RHSA}" ]]; then
-        echo "✗ ${host}: Expected ${TARGET_RHSA}, got ${errata_id}" >&2
-        exit 1
-    fi
+        # Check if conditions are met
+        applicable_ok=false
+        installable_ok=false
 
-    # Verify RHSA is NOT installable
-    if ! is_empty_json_array "${installable}"; then
-        echo "✗ ${host}: ${TARGET_RHSA} is Installable (should not be)" >&2
+        # Verify RHSA is applicable
+        if ! is_empty_json_array "${applicable}"; then
+            # Verify RHSA matches expected ID
+            errata_id=$(echo "${applicable}" | jq -r '.[0]."Errata ID"')
+            if [[ "${errata_id}" == "${TARGET_RHSA}" ]]; then
+                applicable_ok=true
+            fi
+        fi
+
+        # Verify RHSA is NOT installable
+        if is_empty_json_array "${installable}"; then
+            installable_ok=true
+        fi
+
+        # Check if both conditions are met
+        if ${applicable_ok} && ${installable_ok}; then
+            verification_passed=true
+            break
+        fi
+
+        # Not ready yet, wait and retry
+        if [[ ${elapsed} -eq 0 ]]; then
+            echo "  Waiting for Satellite to update... (Applicable=${applicable_ok}, Installable=${installable_ok})" >&2
+        fi
+        sleep ${interval}
+        elapsed=$((elapsed + interval))
+    done
+
+    if ! ${verification_passed}; then
+        echo "✗ ${host}: Timeout after ${max_wait} seconds" >&2
+        echo "  Expected: Applicable=Yes, Installable=No" >&2
+        echo "  Current: Applicable=${applicable_ok}, Installable=${installable_ok}" >&2
         exit 1
     fi
 

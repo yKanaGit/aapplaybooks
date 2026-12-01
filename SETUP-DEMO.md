@@ -359,20 +359,24 @@ export AAP_TOKEN='your-aap-oauth-token'
 
 ### Phase 3: Satellite Content View準備
 
+#### 初回セットアップ
+
 ```bash
 # Dry-run（確認のみ）
 ./setup-patch-demo.sh lightspeed.env dry-run
 
 # 実行
-./setup-patch-demo.sh lightspeed.env
+./setup-patch-demo.sh lightspeed.env setup
 ```
 
 **実施内容**:
 - RHEL7-Patch-Demo Content View作成
 - Errata Filter作成（RHSA-2023:7743除外）
 - 初期バージョン昇格（Dev/QA/Prod）
+- katello-host-toolsの導入とパッケージ情報アップロード
 - パッチ適用後バージョン昇格（Dev）
 - node1→QA, node2→Prod割り当て
+- Errata Applicable/Installable検証（最大120秒待機）
 
 **確認方法**:
 ```bash
@@ -381,6 +385,26 @@ export AAP_TOKEN='your-aap-oauth-token'
 # - Dev環境: 新バージョン（RHSA含む）
 # - Prod環境: 旧バージョン（RHSA除外）
 ```
+
+#### Errata検証のみ（verifyモード）
+
+既存のデモ環境に対して、パッケージ情報の再送信とErrata状態の検証のみを実行：
+
+```bash
+./setup-patch-demo.sh lightspeed.env verify
+```
+
+**実施内容**:
+- 既存Content Viewとホスト割り当ての検証
+- katello-host-toolsの導入（未導入の場合）
+- パッケージ情報の強制アップロード
+- Errata Applicable/Installable検証（最大120秒待機）
+- Insights data送信
+
+**使用ケース**:
+- Step 14でInstallable=Yesの誤判定が発生した場合
+- katello-host-toolsが未導入だった場合
+- パッケージ情報とSatelliteの同期ずれを解消したい場合
 
 ### Phase 4: AAP Patch Workflow作成
 
@@ -687,6 +711,48 @@ exit
 ```
 
 ## トラブルシューティング
+
+### Errata Installable誤判定
+
+**症状**: Step 14で"RHSA is Installable (should not be)"エラーが発生
+
+**原因**: katello-host-toolsが未導入のため、Satelliteがホストの正確なパッケージ情報を持っていない
+
+**背景**:
+- Satellite REST APIとHammer CLIは、ホストからアップロードされたパッケージリストに基づいてErrata Installableを判定
+- katello-host-toolsが未導入の場合、パッケージ情報が古い、または不完全な状態
+- yumリポジトリからパッケージが取得できない場合でも、Satellite上の情報が更新されないとInstallable=Yesと誤判定される
+
+**対処方法**:
+
+1. verifyモードで再検証（推奨）:
+```bash
+./setup-patch-demo.sh lightspeed.env verify
+```
+
+2. 手動で対処する場合:
+```bash
+# node1とnode2で実行
+yum install -y katello-host-tools
+katello-enabled-repos-upload --force
+katello-package-upload --force
+
+# 数分待機後、Hammer CLIで確認
+hammer erratum list --organization 'Default Organization' \
+  --host-id <HOST_ID> --errata-restrict-installable true \
+  --search 'errata_id = RHSA-2023:7743'
+# 結果が[]になればOK
+```
+
+**検証ポイント**:
+- curl/libcurlの旧バージョンがホストに維持されていること
+- yumリポジトリから新バージョンが取得できないこと（QA/Prod環境）
+- Satellite上のパッケージリストが最新であること
+
+**注意事項**:
+- Errata再計算タスクを実行しても、ホストからのパッケージ情報アップロードなしでは解決しない
+- katello-enabled-repos-uploadとkatello-package-uploadの実行後、Satellite側の反映に最大2分程度かかる場合がある
+- setup-patch-demo.shのStep 14は、最大120秒、10秒間隔で自動的にリトライする
 
 ### Content View昇格Job失敗
 
