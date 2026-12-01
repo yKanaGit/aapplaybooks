@@ -1,0 +1,14 @@
+# Python dependencies for AAP/Satellite demo setup scripts
+#
+# Install with:
+#   python3 -m venv .venv
+#   source .venv/bin/activate  # on macOS/Linux
+#   pip install --upgrade pip
+#   pip install -r requirements.txt
+
+# Satellite Webhook automation (setup-satellite-webhook.py)
+requests>=2.31.0
+urllib3>=2.0.0
+
+# AAP resource setup - YAML parsing (setup-*.py scripts)
+PyYAML>=6.0.0

@@ -7,9 +7,12 @@
   vars:
     # Survey variables (can be overridden in Job Template)
     content_view_name: "RHEL7-Patch-Demo"
-    content_view_version: "4.0"
+    source_lifecycle_environment: "RHEL7_Dev"
     target_lifecycle_environment: "RHEL7_QA"
     promote_mode: "dry-run"  # dry-run or promote
+
+    # Target RHSA validation
+    target_rhsa: "RHSA-2023:7743"
 
     # Task polling settings
     task_poll_interval: 5  # seconds
@@ -29,14 +32,14 @@
       ansible.builtin.assert:
         that:
           - content_view_name == "RHEL7-Patch-Demo"
-          - content_view_version == "4.0"
+          - source_lifecycle_environment == "RHEL7_Dev"
           - target_lifecycle_environment == "RHEL7_QA"
           - promote_mode in ["dry-run", "promote"]
         fail_msg: |-
           Invalid parameters detected:
           Content View: {{ content_view_name }} (must be RHEL7-Patch-Demo)
-          Version: {{ content_view_version }} (must be 4.0)
-          Environment: {{ target_lifecycle_environment }} (must be RHEL7_QA)
+          Source Environment: {{ source_lifecycle_environment }} (must be RHEL7_Dev)
+          Target Environment: {{ target_lifecycle_environment }} (must be RHEL7_QA)
           Mode: {{ promote_mode }} (must be dry-run or promote)
 
     - name: Get Content View information
@@ -80,9 +83,9 @@
           ID: {{ _cv_id }}
           Organization ID: {{ _cv_org_id }}
 
-    - name: Get Content View Version information
+    - name: Get source Lifecycle Environment information
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ content_view_version }}"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/organizations/{{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}/environments?search=name%3D%22{{ source_lifecycle_environment }}%22"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -90,27 +93,59 @@
         validate_certs: false
         return_content: true
         status_code: 200
-      register: cvv_response
+      register: source_env_response
       delegate_to: localhost
       become: false
       no_log: true
 
-    - name: Validate Content View Version exists
+    - name: Validate source Lifecycle Environment exists
       ansible.builtin.assert:
         that:
-          - cvv_response.json.results is defined
-          - cvv_response.json.results | length == 1
-          - cvv_response.json.results[0].version == content_view_version
+          - source_env_response.json.results is defined
+          - source_env_response.json.results | length == 1
+          - source_env_response.json.results[0].name == source_lifecycle_environment
         fail_msg: |-
-          Content View Version not found:
-          Content View: {{ content_view_name }}
-          Version: {{ content_view_version }}
-          Results: {{ cvv_response.json.results | default([]) | length }}
+          Source Lifecycle Environment not found:
+          Name: {{ source_lifecycle_environment }}
+          Organization ID: {{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}
+          Results: {{ source_env_response.json.results | default([]) | length }}
 
-    - name: Extract Content View Version information
+    - name: Get all Content View Versions
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: all_cvv_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Find Content View Version in source environment
       ansible.builtin.set_fact:
-        _cvv_id: "{{ cvv_response.json.results[0].id }}"
-        _cvv_environments: "{{ cvv_response.json.results[0].environments }}"
+        _source_cvv: "{{ all_cvv_response.json.results | selectattr('environments', 'defined') | selectattr('environments', 'select', 'match', '.*' + source_lifecycle_environment + '.*') | list | first | default(none) }}"
+
+    - name: Validate Content View Version found in source environment
+      ansible.builtin.assert:
+        that:
+          - _source_cvv is not none
+          - _source_cvv.version is defined
+          - _source_cvv.id is defined
+        fail_msg: |-
+          No Content View Version found in source environment:
+          Source Environment: {{ source_lifecycle_environment }}
+          Content View: {{ content_view_name }}
+          Please ensure a version is published and promoted to {{ source_lifecycle_environment }}
+
+    - name: Extract source Content View Version information
+      ansible.builtin.set_fact:
+        content_view_version: "{{ _source_cvv.version }}"
+        _cvv_id: "{{ _source_cvv.id }}"
+        _cvv_environments: "{{ _source_cvv.environments }}"
 
     - name: Check if already promoted to target environment
       ansible.builtin.set_fact:
@@ -119,13 +154,50 @@
     - name: Display Content View Version information
       ansible.builtin.debug:
         msg: |-
-          Content View Version found:
+          Content View Version found in {{ source_lifecycle_environment }}:
           Version: {{ content_view_version }}
           ID: {{ _cvv_id }}
           Current Environments: {{ _cvv_environments | map(attribute='name') | list | join(', ') }}
           Already promoted to {{ target_lifecycle_environment }}: {{ _already_promoted }}
 
-    - name: Get Lifecycle Environment information
+    - name: Get Content View Version Errata
+      ansible.builtin.uri:
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _cvv_id }}/errata?per_page=1000"
+        method: GET
+        user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
+        password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
+        force_basic_auth: true
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      register: errata_response
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Check if target RHSA is included
+      ansible.builtin.set_fact:
+        _rhsa_included: "{{ errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
+
+    - name: Validate target RHSA is included
+      ansible.builtin.assert:
+        that:
+          - _rhsa_included | bool
+        fail_msg: |-
+          Target RHSA not found in Content View Version:
+          RHSA: {{ target_rhsa }}
+          Content View: {{ content_view_name }}
+          Version: {{ content_view_version }}
+
+          Please ensure the Content View includes the required RHSA.
+          This version may be outdated or missing required errata filters.
+
+    - name: Display RHSA verification result
+      ansible.builtin.debug:
+        msg: |-
+          ✅ Target RHSA {{ target_rhsa }} is included in version {{ content_view_version }}
+
+    - name: Get target Lifecycle Environment information
       ansible.builtin.uri:
         url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/organizations/{{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}/environments?search=name%3D%22{{ target_lifecycle_environment }}%22"
         method: GET

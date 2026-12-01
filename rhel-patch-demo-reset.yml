@@ -7,14 +7,9 @@
   vars:
     # Reset target (fixed values for safety)
     content_view_name: "RHEL7-Patch-Demo"
-    reset_version: "3.0"
     target_lifecycle_environment: "RHEL7_QA"
     dev_environment: "RHEL7_Dev"
     prod_environment: "RHEL7_Prod"
-
-    # Expected Content View versions in environments
-    expected_dev_version: "4.0"
-    expected_prod_version: "3.0"
 
     # Target RHSA
     target_rhsa: "RHSA-2023:7743"
@@ -95,9 +90,9 @@
         _cv_id: "{{ cv_response.json.results[0].id }}"
       run_once: true
 
-    - name: Get Content View Version 3.0 information
+    - name: Get all Content View Versions
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions?version={{ reset_version }}"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_views/{{ _cv_id }}/content_view_versions"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -105,19 +100,47 @@
         validate_certs: false
         return_content: true
         status_code: 200
-      register: cvv_response
+      register: all_cvv_response
       delegate_to: localhost
       become: false
       no_log: true
       run_once: true
 
-    - name: Validate Content View Version 3.0 exists and matches expected value
+    - name: Find Content View Versions in Dev and Prod environments
+      ansible.builtin.set_fact:
+        _dev_cvv: "{{ all_cvv_response.json.results | selectattr('environments', 'defined') | selectattr('environments', 'select', 'match', '.*' + dev_environment + '.*') | list | first | default(none) }}"
+        _prod_cvv: "{{ all_cvv_response.json.results | selectattr('environments', 'defined') | selectattr('environments', 'select', 'match', '.*' + prod_environment + '.*') | list | first | default(none) }}"
+      run_once: true
+
+    - name: Validate Content View Versions found in Dev and Prod
       ansible.builtin.assert:
         that:
-          - cvv_response.json.results is defined
-          - cvv_response.json.results | length == 1
-          - cvv_response.json.results[0].version == reset_version
-          - reset_version == "3.0"
+          - _dev_cvv is not none
+          - _dev_cvv.version is defined
+          - _prod_cvv is not none
+          - _prod_cvv.version is defined
+          - _dev_cvv.version != _prod_cvv.version
+        fail_msg: |-
+          Content View Version validation failed:
+          Dev version: {{ _dev_cvv.version | default('NOT FOUND') }}
+          Prod version: {{ _prod_cvv.version | default('NOT FOUND') }}
+
+          Requirements:
+          - Dev and Prod must have different versions
+          - Both versions must exist
+      run_once: true
+
+    - name: Extract reset version from Prod environment
+      ansible.builtin.set_fact:
+        reset_version: "{{ _prod_cvv.version }}"
+        expected_dev_version: "{{ _dev_cvv.version }}"
+        expected_prod_version: "{{ _prod_cvv.version }}"
+      run_once: true
+
+    - name: Validate reset version matches expected value
+      ansible.builtin.assert:
+        that:
+          - reset_version == expected_prod_version
         fail_msg: |-
           Content View Version validation failed:
           Expected: 3.0

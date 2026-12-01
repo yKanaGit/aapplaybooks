@@ -34,7 +34,7 @@ limit: ""
 extra_vars:
   # Survey variables will override these
   content_view_name: "RHEL7-Patch-Demo"
-  content_view_version: "4.0"
+  source_lifecycle_environment: "RHEL7_Dev"
   target_lifecycle_environment: "RHEL7_QA"
   promote_mode: "dry-run"
 
@@ -50,31 +50,8 @@ survey_enabled: true
 
 survey_spec:
   name: "Content View昇格設定"
-  description: "Satellite Content ViewのLifecycle Environment昇格"
+  description: "RHEL7_DevからRHEL7_QAへContent Viewを自動昇格"
   spec:
-    - question_name: "Content View名"
-      question_description: "昇格対象のContent View（RHEL7-Patch-Demoのみ許可）"
-      variable: content_view_name
-      type: text
-      required: true
-      default: "RHEL7-Patch-Demo"
-
-    - question_name: "Content View Version"
-      question_description: "昇格するバージョン（4.0のみ許可）"
-      variable: content_view_version
-      type: text
-      required: true
-      default: "4.0"
-
-    - question_name: "昇格先Lifecycle Environment"
-      question_description: "昇格先の環境（RHEL7_QAのみ許可）"
-      variable: target_lifecycle_environment
-      type: multiplechoice
-      required: true
-      default: "RHEL7_QA"
-      choices:
-        - "RHEL7_QA"
-
     - question_name: "実行モード"
       question_description: "dry-run: 確認のみ（変更なし）, promote: 実際に昇格を実行"
       variable: promote_mode
