@@ -1,0 +1,29 @@
+---
+- name: Satellite Content View promotion
+  hosts: localhost
+  sources:
+    - ansible.eda.webhook:
+        host: 192.168.0.169
+        port: 5000
+        token: "{{ webhook_token }}"
+
+  rules:
+    - name: Launch EDA patch workflow on QA promotion
+      condition: >-
+        event.payload.event_name == "actions.katello.content_view.promote_succeeded.event.foreman"
+        and event.payload.organization_id == 1
+        and event.payload.content_view_id == 8
+        and event.payload.content_view_name == "RHEL7-Patch-Demo"
+        and event.payload.environments contains "RHEL7_QA"
+        and event.payload.environments not contains "RHEL7_Prod"
+        and event.payload.environments not contains "RHEL7_Dev"
+        and event.payload.environments not contains "Library"
+        and event.payload.task_result == "success"
+        and event.payload.task_state == "stopped"
+      action:
+        run_workflow_template:
+          name: RHEL-Patch-EDA-Workflow
+          organization: Default
+          job_args:
+            extra_vars:
+              apply_patch: true 

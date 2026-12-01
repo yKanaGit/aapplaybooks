@@ -19,3 +19,8 @@ test_cve_*.json
 els-demo.env
 els-demo-*.log
 output/
+
+# EDA Rulebook
+eda.env
+eda-*.log
+.eda-env

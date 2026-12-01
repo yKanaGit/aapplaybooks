@@ -1071,11 +1071,121 @@ AAP UI > Templates > RHEL-Patch-EDA-Workflow > Launch
   3. 手動でnode2のRPMバージョンを確認
 ```
 
-### 次のステップ
+### EDA Rulebook環境構築
 
-- ansible-rulebookとの連携（Satellite Webhookイベント受信）
-- rulebook→Workflow自動起動の実装
-- Content View昇格操作の統合
+OSS ansible-rulebook環境をansible-1サーバー上に構築し、Satellite Webhook経由でAAP Workflowを自動起動します。
+
+#### 概要
+
+- **対象サーバー**: ansible-1（Bastion兼AAP Controller）
+- **実装**: OSS ansible-rulebook 1.3.2
+- **トリガー**: Satellite Content View昇格Webhook
+- **アクション**: AAP Patch Workflow自動起動
+
+#### セットアップ
+
+**1. 事前確認（precheck）**:
+```bash
+# Mac上で実行
+./setup-eda-rulebook.sh lightspeed.env precheck
+```
+
+確認項目:
+- ansible-1へのSSH接続
+- RHEL 9、Python 3.11、Java 17
+- 既存EDA環境の有無
+- ansible-rulebookプロセス状態
+
+**2. ansible-rulebook環境構築（setup）**:
+```bash
+# Mac上で実行
+./setup-eda-rulebook.sh lightspeed.env setup
+```
+
+インストール内容:
+- Python 3.11、pip、Java 17 OpenJDK
+- Python仮想環境（~/eda-demo/venv）
+- ansible-core 2.19.15
+- ansible-rulebook 1.3.2
+- ansible-runner
+- ansible.eda 2.13.0 Collection
+
+**3. Rulebook配置（deploy）**:
+```bash
+# Mac上で実行
+./setup-eda-rulebook.sh lightspeed.env deploy
+```
+
+配置内容:
+- Rulebook（~/eda-demo/satellite-promote.yml）
+- 管理スクリプト（~/eda-demo/manage-rulebook.sh）
+- ansible-1内部IPの自動検出と設定
+
+#### Rulebook起動・停止
+
+**ansible-1上での操作**:
+```bash
+# ansible-1にSSH接続
+ssh -p <port> <user>@<ansible-1-host>
+
+# 環境変数設定
+export AAP_URL='https://your-aap-controller-url'
+export AAP_TOKEN='your-aap-oauth-token'
+export WEBHOOK_TOKEN='your-webhook-secret-token'
+
+# Rulebook起動
+cd ~/eda-demo
+./manage-rulebook.sh start
+
+# 状態確認
+./manage-rulebook.sh status
+
+# ログ確認
+./manage-rulebook.sh logs
+
+# 停止
+./manage-rulebook.sh stop
+```
+
+#### Rulebook設定
+
+**イベント条件**:
+- Satellite Webhook: Content View昇格成功
+- Content View名: RHEL7-Patch-Demo
+- 昇格先環境: RHEL7_QA のみ
+- タスク結果: success
+- タスク状態: stopped
+
+**アクション**:
+- AAP Workflow起動: RHEL-Patch-EDA-Workflow
+- Organization: Default
+- extra_vars: apply_patch=true
+
+#### Webhook認証
+
+- **方式**: Bearer Token認証
+- **Token設定**: 環境変数`WEBHOOK_TOKEN`で指定
+- **Satellite Webhook設定**: 手動設定が必要
+  - URL: `http://<ansible-1-ip>:5000`
+  - Token: `WEBHOOK_TOKEN`と同じ値
+
+#### 注意事項
+
+**セキュリティ**:
+- AAP Token、Webhook TokenをGitHubに保存しない
+- Tokenはログに出力されない
+- 環境変数での受け渡しを推奨
+
+**運用**:
+- ansible-rulebook停止中のWebhookは受信されない（再送なし）
+- デモリセット時はansible-rulebook手動停止が必要
+- 二重起動防止機能あり
+- PIDファイルでプロセス管理
+
+**トラブルシューティング**:
+- ログファイル: `~/eda-demo/ansible-rulebook.log`
+- Webhookポート: TCP 5000がLISTENしているか確認
+- AAP接続: `--controller-ssl-verify no`使用（自己署名証明書対応）
 
 ## デモ環境リセット機能（EDAパッチ適用デモ用）
 
