@@ -131,7 +131,7 @@ if [[ "${org_data}" == "[]" ]]; then
     echo "✗ Organization '${ORGANIZATION}' not found" >&2
     exit 1
 fi
-ORG_ID=$(echo "${org_data}" | jq -r '.[0].ID')
+ORG_ID=$(echo "${org_data}" | jq -r '.[0].Id')
 if [[ -z "${ORG_ID}" ]] || [[ "${ORG_ID}" == "null" ]]; then
     echo "✗ Failed to get Organization ID" >&2
     exit 1
@@ -233,6 +233,65 @@ if ${DRY_RUN}; then
         echo "  Check valid filter types" >&2
     fi
 
+    # Test Lifecycle Environment queries
+    echo "Testing Lifecycle Environment queries..." >&2
+    for env in "RHEL7_Dev" "RHEL7_QA" "RHEL7_Prod"; do
+        env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --search 'name = \"${env}\"'" 2>&1 || echo "ERROR")
+        if [[ "${env_data}" == "ERROR" ]] || [[ "${env_data}" == "[]" ]]; then
+            echo "✗ Lifecycle Environment '${env}' not found" >&2
+            exit 1
+        fi
+        env_id=$(echo "${env_data}" | jq -r '.[0].Id' 2>/dev/null || echo "null")
+        if [[ "${env_id}" == "null" ]] || [[ -z "${env_id}" ]]; then
+            echo "✗ Failed to get ID for ${env}" >&2
+            exit 1
+        fi
+        echo "✓ ${env}: ID=${env_id}" >&2
+    done
+
+    # Test Host queries
+    echo "Testing Host queries..." >&2
+    for host_fqdn in ${NODE1_FQDN} ${NODE2_FQDN}; do
+        host_data=$(hammer_json "host list --organization '${ORGANIZATION}' --search 'name = ${host_fqdn}'" 2>&1 || echo "ERROR")
+        if [[ "${host_data}" == "ERROR" ]] || [[ "${host_data}" == "[]" ]]; then
+            echo "✗ Host '${host_fqdn}' not found" >&2
+            exit 1
+        fi
+        host_id=$(echo "${host_data}" | jq -r '.[0].Id' 2>/dev/null || echo "null")
+        if [[ "${host_id}" == "null" ]] || [[ -z "${host_id}" ]]; then
+            echo "✗ Failed to get ID for ${host_fqdn}" >&2
+            exit 1
+        fi
+        echo "✓ ${host_fqdn}: ID=${host_id}" >&2
+    done
+
+    # Test Content View info and Version structure
+    echo "Testing Content View Version structure..." >&2
+    source_cv_info=$(hammer_json "content-view info --organization '${ORGANIZATION}' --name '${SOURCE_CV_NAME}'" 2>&1 || echo "ERROR")
+    if [[ "${source_cv_info}" == "ERROR" ]]; then
+        echo "✗ Failed to get ${SOURCE_CV_NAME} info" >&2
+        exit 1
+    fi
+    version_count=$(echo "${source_cv_info}" | jq -r '.Versions | to_entries | length' 2>/dev/null || echo "0")
+    if [[ "${version_count}" == "0" ]]; then
+        echo "✗ No versions found in ${SOURCE_CV_NAME}" >&2
+        exit 1
+    fi
+    echo "✓ ${SOURCE_CV_NAME} has ${version_count} versions" >&2
+
+    # Test package list with actual Content View Version
+    echo "Testing package list with Content View Version..." >&2
+    first_version_id=$(echo "${source_cv_info}" | jq -r '.Versions | to_entries | .[0].value.Id' 2>/dev/null || echo "null")
+    if [[ "${first_version_id}" != "null" ]] && [[ -n "${first_version_id}" ]]; then
+        test_packages=$(hammer_json "package list --organization '${ORGANIZATION}' --content-view-version-id ${first_version_id} --search 'name = curl' --full-result true" 2>&1 || echo "ERROR")
+        if [[ "${test_packages}" == "ERROR" ]]; then
+            echo "✗ package list --content-view-version-id failed" >&2
+            exit 1
+        fi
+        pkg_count=$(echo "${test_packages}" | jq -e '. | length' 2>/dev/null || echo "0")
+        echo "✓ package list --content-view-version-id works (found ${pkg_count} curl packages)" >&2
+    fi
+
     echo "" >&2
     cat <<EOF >&2
 [DRY-RUN] Would execute:
@@ -281,26 +340,36 @@ echo "" >&2
 
 # Step 4: Create Erratum exclusion filter
 echo "=== Step 4: Create Erratum exclusion filter ===" >&2
-hammer_exec "content-view filter create --organization '${ORGANIZATION}' --name '${FILTER_NAME}' --type erratum --inclusion false --content-view-id ${DEMO_CV_ID}" >/dev/null
-filter_data=$(hammer_json "content-view filter list --organization '${ORGANIZATION}' --content-view-id ${DEMO_CV_ID}")
-FILTER_ID=$(echo "${filter_data}" | jq -r ".[] | select(.Name == \"${FILTER_NAME}\") | .\"Filter ID\"")
-if [[ -z "${FILTER_ID}" ]] || [[ "${FILTER_ID}" == "null" ]]; then
-    echo "✗ Failed to get Filter ID for ${FILTER_NAME}" >&2
-    exit 1
-fi
-hammer_exec "content-view filter rule create --content-view-filter-id ${FILTER_ID} --errata-id '${TARGET_RHSA}'" >/dev/null
-echo "✓ Created filter ${FILTER_NAME} (ID: ${FILTER_ID})" >&2
+hammer_exec "content-view filter create --organization '${ORGANIZATION}' --name '${FILTER_NAME}' --type erratum --inclusion false --content-view '${DEMO_CV_NAME}'" >/dev/null
+hammer_exec "content-view filter rule create --organization '${ORGANIZATION}' --content-view '${DEMO_CV_NAME}' --content-view-filter '${FILTER_NAME}' --errata-id '${TARGET_RHSA}'" >/dev/null
+echo "✓ Created filter ${FILTER_NAME} with rule ${TARGET_RHSA}" >&2
 echo "" >&2
 
 # Step 5: Publish pre-patch version
 echo "=== Step 5: Publish pre-patch version ===" >&2
+
+# Get existing version IDs before publish
+cv_info_before=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
+existing_ids=$(echo "${cv_info_before}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
+
 echo "Publishing ${DEMO_CV_NAME} (this may take several minutes)..." >&2
 hammer_exec "content-view publish --organization '${ORGANIZATION}' --id ${DEMO_CV_ID} --description 'Pre-patch: ${TARGET_RHSA} excluded'" >/dev/null
-cv_info=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
-PREPATCH_VERSION=$(echo "${cv_info}" | jq -r '.Versions[0].Version')
-PREPATCH_CVV_ID=$(echo "${cv_info}" | jq -r '.Versions[0].ID')
-if [[ -z "${PREPATCH_VERSION}" ]] || [[ "${PREPATCH_VERSION}" == "null" ]] || [[ -z "${PREPATCH_CVV_ID}" ]] || [[ "${PREPATCH_CVV_ID}" == "null" ]]; then
-    echo "✗ Failed to get pre-patch version information" >&2
+
+# Get version IDs after publish and find the new one
+cv_info_after=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
+all_ids=$(echo "${cv_info_after}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
+
+# Find new version ID (ID that exists in all_ids but not in existing_ids)
+PREPATCH_CVV_ID=$(comm -13 <(echo "${existing_ids}") <(echo "${all_ids}") | head -1)
+if [[ -z "${PREPATCH_CVV_ID}" ]] || [[ "${PREPATCH_CVV_ID}" == "null" ]]; then
+    echo "✗ Failed to identify newly published version" >&2
+    exit 1
+fi
+
+# Get version details
+PREPATCH_VERSION=$(echo "${cv_info_after}" | jq -r ".Versions | to_entries | .[] | select(.value.Id == ${PREPATCH_CVV_ID}) | .value.Version")
+if [[ -z "${PREPATCH_VERSION}" ]] || [[ "${PREPATCH_VERSION}" == "null" ]]; then
+    echo "✗ Failed to get version number for CVV ID ${PREPATCH_CVV_ID}" >&2
     exit 1
 fi
 echo "✓ Published pre-patch version ${PREPATCH_VERSION} (CVV ID: ${PREPATCH_CVV_ID})" >&2
@@ -309,21 +378,31 @@ echo "" >&2
 # Step 6: Verify pre-patch RPM exclusion
 echo "=== Step 6: Verify pre-patch RPM versions ===" >&2
 for rpm in "${TARGET_RPMS[@]}"; do
-    packages=$(hammer_json "package list --organization '${ORGANIZATION}' --content-view-id ${DEMO_CV_ID} --content-view-version '${PREPATCH_VERSION}' --search 'name = ${rpm}' --per-page 100")
+    # Get all packages (use --full-result true to avoid pagination issues)
+    packages=$(hammer_json "package list --organization '${ORGANIZATION}' --content-view-version-id ${PREPATCH_CVV_ID} --search 'name = ${rpm}' --full-result true")
 
-    # Check old version exists
-    if ! echo "${packages}" | jq -e ".[] | select(.Version == \"${OLD_VERSION}\")" >/dev/null; then
-        echo "✗ ${rpm} ${OLD_VERSION} not found in pre-patch version" >&2
+    # Validate JSON response
+    if ! echo "${packages}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
+        echo "✗ Failed to get package list for ${rpm}" >&2
+        echo "Response: ${packages}" >&2
         exit 1
     fi
 
-    # Check new version does NOT exist
-    if echo "${packages}" | jq -e ".[] | select(.Version == \"${NEW_VERSION}\")" >/dev/null 2>&1; then
-        echo "✗ ${rpm} ${NEW_VERSION} found in pre-patch (should be excluded)" >&2
+    # Check old RPM filename exists
+    old_rpm_file="${rpm}-${OLD_VERSION}.x86_64.rpm"
+    if ! echo "${packages}" | jq -e ".[] | select(.Filename == \"${old_rpm_file}\")" >/dev/null 2>&1; then
+        echo "✗ ${old_rpm_file} not found in pre-patch version" >&2
         exit 1
     fi
 
-    echo "✓ ${rpm}: ${OLD_VERSION} included, ${NEW_VERSION} excluded" >&2
+    # Check new RPM filename does NOT exist
+    new_rpm_file="${rpm}-${NEW_VERSION}.x86_64.rpm"
+    if echo "${packages}" | jq -e ".[] | select(.Filename == \"${new_rpm_file}\")" >/dev/null 2>&1; then
+        echo "✗ ${new_rpm_file} found in pre-patch (should be excluded)" >&2
+        exit 1
+    fi
+
+    echo "✓ ${rpm}: ${old_rpm_file} included, ${new_rpm_file} excluded" >&2
 done
 echo "" >&2
 
@@ -336,7 +415,7 @@ for env in "RHEL7_Dev" "RHEL7_QA" "RHEL7_Prod"; do
         echo "✗ Lifecycle Environment '${env}' not found" >&2
         exit 1
     fi
-    env_id=$(echo "${env_data}" | jq -r '.[0].ID')
+    env_id=$(echo "${env_data}" | jq -r '.[0].Id')
     if [[ -z "${env_id}" ]] || [[ "${env_id}" == "null" ]]; then
         echo "✗ Failed to get Lifecycle Environment ID for ${env}" >&2
         exit 1
@@ -378,19 +457,35 @@ echo "" >&2
 
 # Step 10: Delete filter
 echo "=== Step 10: Delete Erratum filter ===" >&2
-hammer_exec "content-view filter delete --organization '${ORGANIZATION}' --id ${FILTER_ID} --content-view-id ${DEMO_CV_ID}" >/dev/null
+hammer_exec "content-view filter delete --organization '${ORGANIZATION}' --name '${FILTER_NAME}' --content-view '${DEMO_CV_NAME}'" >/dev/null
 echo "✓ Deleted filter ${FILTER_NAME}" >&2
 echo "" >&2
 
 # Step 11: Publish post-patch version
 echo "=== Step 11: Publish post-patch version ===" >&2
+
+# Get existing version IDs before publish
+cv_info_before=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
+existing_ids=$(echo "${cv_info_before}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
+
 echo "Publishing ${DEMO_CV_NAME} (this may take several minutes)..." >&2
 hammer_exec "content-view publish --organization '${ORGANIZATION}' --id ${DEMO_CV_ID} --description 'Post-patch: ${TARGET_RHSA} included'" >/dev/null
-cv_info=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
-POSTPATCH_VERSION=$(echo "${cv_info}" | jq -r '.Versions[0].Version')
-POSTPATCH_CVV_ID=$(echo "${cv_info}" | jq -r '.Versions[0].ID')
-if [[ -z "${POSTPATCH_VERSION}" ]] || [[ "${POSTPATCH_VERSION}" == "null" ]] || [[ -z "${POSTPATCH_CVV_ID}" ]] || [[ "${POSTPATCH_CVV_ID}" == "null" ]]; then
-    echo "✗ Failed to get post-patch version information" >&2
+
+# Get version IDs after publish and find the new one
+cv_info_after=$(hammer_json "content-view info --organization '${ORGANIZATION}' --id ${DEMO_CV_ID}")
+all_ids=$(echo "${cv_info_after}" | jq -r '.Versions | to_entries | .[].value.Id' | sort -n)
+
+# Find new version ID (ID that exists in all_ids but not in existing_ids)
+POSTPATCH_CVV_ID=$(comm -13 <(echo "${existing_ids}") <(echo "${all_ids}") | head -1)
+if [[ -z "${POSTPATCH_CVV_ID}" ]] || [[ "${POSTPATCH_CVV_ID}" == "null" ]]; then
+    echo "✗ Failed to identify newly published version" >&2
+    exit 1
+fi
+
+# Get version details
+POSTPATCH_VERSION=$(echo "${cv_info_after}" | jq -r ".Versions | to_entries | .[] | select(.value.Id == ${POSTPATCH_CVV_ID}) | .value.Version")
+if [[ -z "${POSTPATCH_VERSION}" ]] || [[ "${POSTPATCH_VERSION}" == "null" ]]; then
+    echo "✗ Failed to get version number for CVV ID ${POSTPATCH_CVV_ID}" >&2
     exit 1
 fi
 echo "✓ Published post-patch version ${POSTPATCH_VERSION} (CVV ID: ${POSTPATCH_CVV_ID})" >&2
@@ -399,21 +494,31 @@ echo "" >&2
 # Step 12: Verify post-patch RPM inclusion
 echo "=== Step 12: Verify post-patch RPM versions ===" >&2
 for rpm in "${TARGET_RPMS[@]}"; do
-    packages=$(hammer_json "package list --organization '${ORGANIZATION}' --content-view-id ${DEMO_CV_ID} --content-view-version '${POSTPATCH_VERSION}' --search 'name = ${rpm}' --per-page 100")
+    # Get all packages (use --full-result true to avoid pagination issues)
+    packages=$(hammer_json "package list --organization '${ORGANIZATION}' --content-view-version-id ${POSTPATCH_CVV_ID} --search 'name = ${rpm}' --full-result true")
 
-    if ! echo "${packages}" | jq -e ".[] | select(.Version == \"${NEW_VERSION}\")" >/dev/null; then
-        echo "✗ ${rpm} ${NEW_VERSION} not found in post-patch version" >&2
+    # Validate JSON response
+    if ! echo "${packages}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
+        echo "✗ Failed to get package list for ${rpm}" >&2
+        echo "Response: ${packages}" >&2
         exit 1
     fi
 
-    echo "✓ ${rpm}: ${NEW_VERSION} included" >&2
+    # Check new RPM filename exists
+    new_rpm_file="${rpm}-${NEW_VERSION}.x86_64.rpm"
+    if ! echo "${packages}" | jq -e ".[] | select(.Filename == \"${new_rpm_file}\")" >/dev/null 2>&1; then
+        echo "✗ ${new_rpm_file} not found in post-patch version" >&2
+        exit 1
+    fi
+
+    echo "✓ ${rpm}: ${new_rpm_file} included" >&2
 done
 echo "" >&2
 
 # Step 13: Promote to Dev only
 echo "=== Step 13: Promote post-patch to Dev only ===" >&2
 env_data=$(hammer_json "lifecycle-environment list --organization '${ORGANIZATION}' --search 'name = \"RHEL7_Dev\"'")
-dev_id=$(echo "${env_data}" | jq -r '.[0].ID')
+dev_id=$(echo "${env_data}" | jq -r '.[0].Id')
 if [[ -z "${dev_id}" ]] || [[ "${dev_id}" == "null" ]]; then
     echo "✗ Failed to get Lifecycle Environment ID for RHEL7_Dev" >&2
     exit 1
@@ -433,17 +538,39 @@ for host in ${NODE1_FQDN} ${NODE2_FQDN}; do
         exit 1
     fi
 
-    # Applicable (installable=false)
-    applicable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-installable false --search 'errata_id = ${TARGET_RHSA}'")
+    # Applicable (restrict-applicable=true, restrict-installable=false)
+    applicable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-applicable true --errata-restrict-installable false --search 'errata_id = ${TARGET_RHSA}'")
 
-    # Installable (installable=true)
+    # Installable (restrict-installable=true)
     installable=$(hammer_json "erratum list --organization '${ORGANIZATION}' --host-id ${host_id} --errata-restrict-installable true --search 'errata_id = ${TARGET_RHSA}'")
 
+    # Validate JSON responses
+    if ! echo "${applicable}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
+        echo "✗ ${host}: Failed to get applicable errata" >&2
+        echo "Response: ${applicable}" >&2
+        exit 1
+    fi
+
+    if ! echo "${installable}" | jq -e '. | type == "array"' >/dev/null 2>&1; then
+        echo "✗ ${host}: Failed to get installable errata" >&2
+        echo "Response: ${installable}" >&2
+        exit 1
+    fi
+
+    # Verify RHSA is applicable
     if [[ "${applicable}" == "[]" ]]; then
         echo "✗ ${host}: ${TARGET_RHSA} not Applicable" >&2
         exit 1
     fi
 
+    # Verify RHSA matches expected ID
+    errata_id=$(echo "${applicable}" | jq -r '.[0]."Errata ID"')
+    if [[ "${errata_id}" != "${TARGET_RHSA}" ]]; then
+        echo "✗ ${host}: Expected ${TARGET_RHSA}, got ${errata_id}" >&2
+        exit 1
+    fi
+
+    # Verify RHSA is NOT installable
     if [[ "${installable}" != "[]" ]]; then
         echo "✗ ${host}: ${TARGET_RHSA} is Installable (should not be)" >&2
         exit 1
