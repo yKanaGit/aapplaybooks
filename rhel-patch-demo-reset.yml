@@ -186,9 +186,9 @@
           Will be verified for RHSA inclusion
       run_once: true
 
-    - name: Get Dev Content View Version Errata
+    - name: Get Dev Content View Version Errata for target RHSA
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _dev_cvv.id }}/errata?per_page=1000"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/v2/errata?organization_id={{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}&content_view_version_id={{ _dev_cvv.id }}&search=errata_id%20%3D%20{{ target_rhsa }}"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -202,9 +202,21 @@
       no_log: true
       run_once: true
 
-    - name: Get Prod Content View Version Errata
+    - name: Validate Dev Errata API response
+      ansible.builtin.assert:
+        that:
+          - dev_errata_response.json is defined
+          - dev_errata_response.json.error is not defined or dev_errata_response.json.error is none
+          - dev_errata_response.json.subtotal is defined
+          - dev_errata_response.json.results is defined
+        fail_msg: |-
+          Dev Errata API response validation failed:
+          Response: {{ dev_errata_response.json | default('NO JSON') }}
+      run_once: true
+
+    - name: Get Prod Content View Version Errata for target RHSA
       ansible.builtin.uri:
-        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/content_view_versions/{{ _prod_cvv.id }}/errata?per_page=1000"
+        url: "{{ lookup('env', 'SATELLITE_URL') }}/katello/api/v2/errata?organization_id={{ lookup('env', 'SATELLITE_ORGANIZATION_ID') }}&content_view_version_id={{ _prod_cvv.id }}&search=errata_id%20%3D%20{{ target_rhsa }}"
         method: GET
         user: "{{ lookup('env', 'SATELLITE_USERNAME') }}"
         password: "{{ lookup('env', 'SATELLITE_PASSWORD') }}"
@@ -218,10 +230,22 @@
       no_log: true
       run_once: true
 
+    - name: Validate Prod Errata API response
+      ansible.builtin.assert:
+        that:
+          - prod_errata_response.json is defined
+          - prod_errata_response.json.error is not defined or prod_errata_response.json.error is none
+          - prod_errata_response.json.subtotal is defined
+          - prod_errata_response.json.results is defined
+        fail_msg: |-
+          Prod Errata API response validation failed:
+          Response: {{ prod_errata_response.json | default('NO JSON') }}
+      run_once: true
+
     - name: Check RHSA presence in Dev and Prod
       ansible.builtin.set_fact:
-        _dev_rhsa_included: "{{ dev_errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
-        _prod_rhsa_included: "{{ prod_errata_response.json.results | selectattr('errata_id', 'equalto', target_rhsa) | list | length > 0 }}"
+        _dev_rhsa_included: "{{ dev_errata_response.json.subtotal == 1 and dev_errata_response.json.results | length == 1 and dev_errata_response.json.results[0].errata_id == target_rhsa }}"
+        _prod_rhsa_included: "{{ prod_errata_response.json.subtotal == 1 and prod_errata_response.json.results | length == 1 }}"
       run_once: true
 
     - name: Validate RHSA is in Dev but not in Prod
