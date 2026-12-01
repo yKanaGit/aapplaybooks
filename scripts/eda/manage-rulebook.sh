@@ -13,9 +13,19 @@ EDA_LOGFILE="${EDA_DIR}/ansible-rulebook.log"
 EDA_PIDFILE="${EDA_DIR}/ansible-rulebook.pid"
 EDA_PORT="5000"
 
-# Detect JAVA_HOME
+# Detect JAVA_HOME for Java 17
 if [[ -z "${JAVA_HOME:-}" ]]; then
-    if [[ -x /usr/bin/java ]]; then
+    # Find Java 17 installation
+    for java_base in /usr/lib/jvm/java-17-openjdk* /usr/lib/jvm/jre-17-openjdk*; do
+        if [[ -d "${java_base}" ]]; then
+            JAVA_HOME="${java_base}"
+            export JAVA_HOME
+            break
+        fi
+    done
+
+    # Fallback to default java
+    if [[ -z "${JAVA_HOME:-}" ]] && [[ -x /usr/bin/java ]]; then
         JAVA_HOME="$(dirname $(dirname $(readlink -f $(which java))))"
         export JAVA_HOME
     fi
@@ -58,23 +68,37 @@ Examples:
   # Stop rulebook
   $(basename "$0") stop
 
+Notes:
+  - ansible-rulebook uses CONTROLLER_TOKEN environment variable for AAP authentication
+  - WEBHOOK_TOKEN is converted to webhook_token for use in rulebook
+
 EOF
     exit 0
 }
 
 # Check if ansible-rulebook process is running
+# Returns 0 if running, 1 if not
 is_running() {
     if [[ -f "${EDA_PIDFILE}" ]]; then
         local pid
         pid=$(cat "${EDA_PIDFILE}")
-        if ps -p "${pid}" >/dev/null 2>&1; then
-            # Verify it's actually ansible-rulebook
-            if ps -p "${pid}" -o comm= | grep -q "ansible-rulebook"; then
-                return 0
-            fi
+
+        # Check if process exists
+        if ! ps -p "${pid}" >/dev/null 2>&1; then
+            # Stale PID file
+            rm -f "${EDA_PIDFILE}"
+            return 1
         fi
-        # Stale PID file
-        rm -f "${EDA_PIDFILE}"
+
+        # Verify it's our ansible-rulebook process
+        # Check command line for rulebook file
+        if ps -p "${pid}" -o args= | grep -q "satellite-promote"; then
+            return 0
+        else
+            # PID reused by different process
+            rm -f "${EDA_PIDFILE}"
+            return 1
+        fi
     fi
     return 1
 }
@@ -88,6 +112,18 @@ get_pid() {
     fi
 }
 
+# Check if port is in use
+is_port_in_use() {
+    local port="$1"
+    if ss -tln 2>/dev/null | grep -q ":${port}\s"; then
+        return 0
+    elif netstat -tln 2>/dev/null | grep -q ":${port}\s"; then
+        return 0
+    else
+        return 1
+    fi
+}
+
 # Start ansible-rulebook
 start_rulebook() {
     echo "Starting ansible-rulebook..."
@@ -95,6 +131,13 @@ start_rulebook() {
     # Check if already running
     if is_running; then
         echo "Error: ansible-rulebook is already running (PID: $(get_pid))" >&2
+        exit 1
+    fi
+
+    # Check if port is already in use
+    if is_port_in_use "${EDA_PORT}"; then
+        echo "Error: Port ${EDA_PORT} is already in use" >&2
+        echo "Check for other processes: ss -tlnp | grep ${EDA_PORT}" >&2
         exit 1
     fi
 
@@ -133,19 +176,26 @@ start_rulebook() {
     export ANSIBLE_COLLECTIONS_PATH="${EDA_COLLECTIONS}"
     export JAVA_HOME="${JAVA_HOME:-}"
 
+    # Convert WEBHOOK_TOKEN to webhook_token for rulebook variable
+    export webhook_token="${WEBHOOK_TOKEN}"
+
+    # Use CONTROLLER_TOKEN environment variable for AAP authentication
+    # This avoids exposing token in command line arguments
+    export CONTROLLER_TOKEN="${AAP_TOKEN}"
+
     # Start ansible-rulebook in background
     echo "Starting ansible-rulebook (background)..."
     echo "  Rulebook: ${EDA_RULEBOOK}"
     echo "  AAP URL: ${AAP_URL}"
     echo "  Webhook Port: ${EDA_PORT}"
     echo "  Log file: ${EDA_LOGFILE}"
+    echo "  JAVA_HOME: ${JAVA_HOME}"
 
     nohup "${EDA_VENV}/bin/ansible-rulebook" \
         --rulebook "${EDA_RULEBOOK}" \
         -i localhost, \
         --env-vars webhook_token \
         --controller-url "${AAP_URL}" \
-        --controller-token "${AAP_TOKEN}" \
         --controller-ssl-verify no \
         --verbose \
         > "${EDA_LOGFILE}" 2>&1 &
@@ -153,24 +203,54 @@ start_rulebook() {
     local pid=$!
     echo "${pid}" > "${EDA_PIDFILE}"
 
-    # Wait a moment for startup
-    sleep 3
+    # Set restrictive permissions on log file
+    chmod 600 "${EDA_LOGFILE}"
 
-    # Verify process is still running
-    if ! is_running; then
-        echo "Error: ansible-rulebook failed to start" >&2
-        echo "Check log file: ${EDA_LOGFILE}" >&2
-        exit 1
-    fi
+    # Wait for startup and verify
+    echo "Waiting for ansible-rulebook to start..."
+    local max_wait=30
+    local count=0
+    local started=false
 
-    echo "✓ ansible-rulebook started (PID: ${pid})"
+    while [[ ${count} -lt ${max_wait} ]]; do
+        sleep 1
+        count=$((count + 1))
 
-    # Check if port is listening
-    sleep 2
-    if ss -tln | grep -q ":${EDA_PORT}"; then
-        echo "✓ Webhook listening on port ${EDA_PORT}"
+        # Check if process is still running
+        if ! is_running; then
+            echo "Error: ansible-rulebook failed to start" >&2
+            echo "Check log file: ${EDA_LOGFILE}" >&2
+            if [[ -f "${EDA_LOGFILE}" ]]; then
+                echo "" >&2
+                echo "Last 20 lines of log:" >&2
+                tail -20 "${EDA_LOGFILE}" >&2
+            fi
+            exit 1
+        fi
+
+        # Check if port is listening
+        if is_port_in_use "${EDA_PORT}"; then
+            # Verify it's our process listening
+            if command -v lsof >/dev/null 2>&1; then
+                if lsof -i ":${EDA_PORT}" -sTCP:LISTEN 2>/dev/null | grep -q "${pid}"; then
+                    started=true
+                    break
+                fi
+            else
+                # lsof not available, assume it's our process
+                started=true
+                break
+            fi
+        fi
+    done
+
+    if ! ${started}; then
+        echo "Warning: Webhook port ${EDA_PORT} not listening after ${max_wait} seconds" >&2
+        echo "Process is running but may still be initializing" >&2
+        echo "Check status with: $(basename "$0") status" >&2
     else
-        echo "⚠ Warning: Port ${EDA_PORT} not listening yet (may take a few seconds)"
+        echo "✓ ansible-rulebook started successfully (PID: ${pid})"
+        echo "✓ Webhook listening on port ${EDA_PORT}"
     fi
 
     echo ""
@@ -198,9 +278,10 @@ stop_rulebook() {
 
     # Wait for process to stop (max 10 seconds)
     local count=0
-    while ps -p "${pid}" >/dev/null 2>&1 && [[ ${count} -lt 10 ]]; do
+    local max_wait=10
+    while ps -p "${pid}" >/dev/null 2>&1 && [[ ${count} -lt ${max_wait} ]]; do
         sleep 1
-        ((count++))
+        count=$((count + 1))
     done
 
     # Force kill if still running
@@ -236,10 +317,19 @@ show_status() {
         echo ""
 
         # Check port
-        if ss -tln | grep -q ":${EDA_PORT}"; then
-            echo "Webhook: Listening on port ${EDA_PORT}"
+        if is_port_in_use "${EDA_PORT}"; then
+            echo "Webhook: Listening on port ${EDA_PORT} ✓"
+
+            # Show which process owns the port
+            if command -v lsof >/dev/null 2>&1; then
+                local port_owner
+                port_owner=$(lsof -i ":${EDA_PORT}" -sTCP:LISTEN 2>/dev/null | tail -1 | awk '{print $2}' || echo "")
+                if [[ -n "${port_owner}" ]] && [[ "${port_owner}" != "${pid}" ]]; then
+                    echo "  ⚠ Warning: Port ${EDA_PORT} is owned by PID ${port_owner}, not ${pid}"
+                fi
+            fi
         else
-            echo "Webhook: NOT listening on port ${EDA_PORT}"
+            echo "Webhook: NOT listening on port ${EDA_PORT} ✗"
         fi
     else
         echo "Status: NOT RUNNING"
@@ -247,9 +337,14 @@ show_status() {
 
     echo ""
     echo "Files:"
-    echo "  Rulebook: ${EDA_RULEBOOK} $(test -f "${EDA_RULEBOOK}" && echo "(exists)" || echo "(missing)")"
-    echo "  Log file: ${EDA_LOGFILE} $(test -f "${EDA_LOGFILE}" && echo "(exists)" || echo "(missing)")"
-    echo "  PID file: ${EDA_PIDFILE} $(test -f "${EDA_PIDFILE}" && echo "(exists)" || echo "(not running)")"
+    echo "  Rulebook: ${EDA_RULEBOOK} $(test -f "${EDA_RULEBOOK}" && echo "✓" || echo "✗")"
+    echo "  Log file: ${EDA_LOGFILE} $(test -f "${EDA_LOGFILE}" && echo "✓" || echo "✗")"
+    echo "  PID file: ${EDA_PIDFILE} $(test -f "${EDA_PIDFILE}" && echo "✓" || echo "✗")"
+
+    echo ""
+    echo "Environment:"
+    echo "  JAVA_HOME: ${JAVA_HOME:-not set}"
+    echo "  ANSIBLE_COLLECTIONS_PATH: ${ANSIBLE_COLLECTIONS_PATH:-not set}"
 
     if [[ -f "${EDA_LOGFILE}" ]]; then
         echo ""

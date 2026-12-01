@@ -1082,7 +1082,9 @@ OSS ansible-rulebook環境をansible-1サーバー上に構築し、Satellite We
 - **トリガー**: Satellite Content View昇格Webhook
 - **アクション**: AAP Patch Workflow自動起動
 
-#### セットアップ
+#### セットアップ（新規RHDP環境）
+
+**重要**: 既存のansible-rulebook稼働環境では、setup/deploy実行前に必ず停止してください。
 
 **1. 事前確認（precheck）**:
 ```bash
@@ -1091,20 +1093,25 @@ OSS ansible-rulebook環境をansible-1サーバー上に構築し、Satellite We
 ```
 
 確認項目:
-- ansible-1へのSSH接続
-- RHEL 9、Python 3.11、Java 17
-- 既存EDA環境の有無
-- ansible-rulebookプロセス状態
+- ansible-1へのSSH接続（必須）
+- RHEL 9確認（必須）
+- Python 3.11、Java 17（未導入の場合はsetupでインストール）
+- 既存EDA環境の有無（再利用可能）
+- ansible-rulebookプロセス状態（稼働中の場合は停止が必要）
 
 **2. ansible-rulebook環境構築（setup）**:
 ```bash
 # Mac上で実行
+# ansible-rulebook稼働中の場合は事前に停止すること
 ./setup-eda-rulebook.sh lightspeed.env setup
+
+# Dry-run（実際の変更なし）
+DRY_RUN=true ./setup-eda-rulebook.sh lightspeed.env setup
 ```
 
 インストール内容:
 - Python 3.11、pip、Java 17 OpenJDK
-- Python仮想環境（~/eda-demo/venv）
+- Python仮想環境（~/eda-demo/venv、既存は再利用）
 - ansible-core 2.19.15
 - ansible-rulebook 1.3.2
 - ansible-runner
@@ -1113,13 +1120,25 @@ OSS ansible-rulebook環境をansible-1サーバー上に構築し、Satellite We
 **3. Rulebook配置（deploy）**:
 ```bash
 # Mac上で実行
+# ansible-rulebook稼働中の場合は事前に停止すること
+
+# Satellite認証情報を環境変数で指定（推奨）
+export SATELLITE_URL='https://satellite.example.com'
+export SATELLITE_USERNAME='admin'
+export SATELLITE_PASSWORD='your-password'
+./setup-eda-rulebook.sh lightspeed.env deploy
+
+# または対話入力
 ./setup-eda-rulebook.sh lightspeed.env deploy
 ```
 
-配置内容:
+配置内容と動的設定:
 - Rulebook（~/eda-demo/satellite-promote.yml）
+- **Organization ID**: Satellite APIから自動取得
+- **Content View ID**: RHEL7-Patch-DemoのIDを自動取得
+- **Webhook受信IP**: ansible-1の内部IP自動検出（Satelliteへのルーティング情報から取得）
 - 管理スクリプト（~/eda-demo/manage-rulebook.sh）
-- ansible-1内部IPの自動検出と設定
+- 既存Rulebookの上書き確認あり
 
 #### Rulebook起動・停止
 
@@ -1128,7 +1147,7 @@ OSS ansible-rulebook環境をansible-1サーバー上に構築し、Satellite We
 # ansible-1にSSH接続
 ssh -p <port> <user>@<ansible-1-host>
 
-# 環境変数設定
+# 環境変数設定（必須）
 export AAP_URL='https://your-aap-controller-url'
 export AAP_TOKEN='your-aap-oauth-token'
 export WEBHOOK_TOKEN='your-webhook-secret-token'
@@ -1137,7 +1156,7 @@ export WEBHOOK_TOKEN='your-webhook-secret-token'
 cd ~/eda-demo
 ./manage-rulebook.sh start
 
-# 状態確認
+# 状態確認（プロセス、ポート5000、ログ）
 ./manage-rulebook.sh status
 
 # ログ確認
@@ -1145,7 +1164,21 @@ cd ~/eda-demo
 
 # 停止
 ./manage-rulebook.sh stop
+
+# 再起動
+./manage-rulebook.sh restart
 ```
+
+**セキュリティ**:
+- AAP_TOKENは環境変数CONTROLLER_TOKENとして安全に渡されます（CLIには表示されません）
+- WEBHOOK_TOKENはwebhook_tokenに変換されてRulebookで使用されます
+- ログファイル（ansible-rulebook.log）のアクセス権限は600に制限されます
+
+**起動確認**:
+- プロセスがRulebook（satellite-promote.yml）を実行していることを確認
+- TCP 5000がLISTEN状態であることを確認（最大30秒ポーリング）
+- ポート5000が既に使用中の場合は起動しません
+- 起動失敗時はログファイル最終20行を表示
 
 #### Rulebook設定
 
