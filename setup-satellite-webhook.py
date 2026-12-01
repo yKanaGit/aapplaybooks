@@ -140,6 +140,11 @@ class SatelliteWebhookSetup:
             print(f"Error: Multiple organizations found with name '{org_name}'", file=sys.stderr)
             sys.exit(1)
 
+        # Verify exact name match
+        if results[0].get('name') != org_name:
+            print(f"Error: Organization name mismatch: got '{results[0].get('name')}', expected '{org_name}'", file=sys.stderr)
+            sys.exit(1)
+
         org_id = results[0]['id']
         print(f"  Organization ID: {org_id}")
         return org_id
@@ -157,6 +162,11 @@ class SatelliteWebhookSetup:
             print(f"Error: Multiple locations found with name '{location_name}'", file=sys.stderr)
             sys.exit(1)
 
+        # Verify exact name match
+        if results[0].get('name') != location_name:
+            print(f"Error: Location name mismatch: got '{results[0].get('name')}', expected '{location_name}'", file=sys.stderr)
+            sys.exit(1)
+
         location_id = results[0]['id']
         print(f"  Location ID: {location_id}")
         return location_id
@@ -170,6 +180,11 @@ class SatelliteWebhookSetup:
             return None
         if len(results) > 1:
             print(f"Error: Multiple webhook templates found with name '{name}'", file=sys.stderr)
+            sys.exit(1)
+
+        # Verify exact name match
+        if results[0].get('name') != name:
+            print(f"Error: Webhook template name mismatch: got '{results[0].get('name')}', expected '{name}'", file=sys.stderr)
             sys.exit(1)
 
         # Get full details
@@ -186,7 +201,7 @@ class SatelliteWebhookSetup:
             "webhook_template": {
                 "name": WEBHOOK_TEMPLATE_NAME,
                 "template": template_body,
-                "description": "JSON payload for EDA integration",
+                "description": "",
                 "snippet": False,
                 "default": False,
                 "locked": False,
@@ -203,6 +218,7 @@ class SatelliteWebhookSetup:
                 print(f"  ✓ Created Webhook Template (ID: {template_id})")
                 return template_id
             else:
+                print(f"  [DRY-RUN] Template ID will be assigned after creation")
                 return 0
 
         # Check for differences
@@ -211,6 +227,22 @@ class SatelliteWebhookSetup:
 
         if existing.get('template', '').strip() != template_body.strip():
             print(f"  Template body differs")
+            needs_update = True
+
+        if existing.get('description', '') != desired_data['webhook_template']['description']:
+            print(f"  Description differs")
+            needs_update = True
+
+        if existing.get('snippet') != desired_data['webhook_template']['snippet']:
+            print(f"  Snippet flag differs")
+            needs_update = True
+
+        if existing.get('default') != desired_data['webhook_template']['default']:
+            print(f"  Default flag differs")
+            needs_update = True
+
+        if existing.get('locked') != desired_data['webhook_template']['locked']:
+            print(f"  Locked flag differs")
             needs_update = True
 
         existing_org_ids = sorted([org['id'] for org in existing.get('organizations', [])])
@@ -242,6 +274,11 @@ class SatelliteWebhookSetup:
             return None
         if len(results) > 1:
             print(f"Error: Multiple webhooks found with name '{name}'", file=sys.stderr)
+            sys.exit(1)
+
+        # Verify exact name match
+        if results[0].get('name') != name:
+            print(f"Error: Webhook name mismatch: got '{results[0].get('name')}', expected '{name}'", file=sys.stderr)
             sys.exit(1)
 
         # Get full details
@@ -279,6 +316,7 @@ class SatelliteWebhookSetup:
                 print(f"  ✓ Created Webhook (ID: {webhook_id})")
                 return webhook_id
             else:
+                print(f"  [DRY-RUN] Webhook ID will be assigned after creation")
                 return 0
 
         # Check for differences
@@ -312,14 +350,8 @@ class SatelliteWebhookSetup:
         try:
             existing_headers = json.loads(existing.get('http_headers', '{}'))
             desired_headers = json.loads(http_headers)
-            # Only compare Authorization presence, not value (to avoid logging token)
-            if 'Authorization' in existing_headers and 'Authorization' in desired_headers:
-                if existing_headers.get('Authorization', '').startswith('Bearer '):
-                    # Headers exist and have Bearer token format - consider them same
-                    pass
-                else:
-                    needs_update = True
-            elif existing_headers != desired_headers:
+            # Compare actual header values, but don't log token
+            if existing_headers != desired_headers:
                 print(f"  HTTP headers differ")
                 needs_update = True
         except (json.JSONDecodeError, TypeError):
@@ -328,6 +360,10 @@ class SatelliteWebhookSetup:
 
         if existing.get('enabled') != True:
             print(f"  Enabled state differs")
+            needs_update = True
+
+        if existing.get('verify_ssl') != True:
+            print(f"  SSL verification differs")
             needs_update = True
 
         if needs_update:
@@ -340,7 +376,103 @@ class SatelliteWebhookSetup:
 
         return webhook_id
 
-    def verify_configuration(self, template_id: int, webhook_id: int):
+    def verify_webhook_template_config(self, template_id: int, expected_body: str,
+                                       expected_org_id: int, expected_location_id: int):
+        """Verify Webhook Template configuration matches expected values"""
+        template = self._api_get(f"/api/webhook_templates/{template_id}")
+
+        errors = []
+
+        if template.get('name') != WEBHOOK_TEMPLATE_NAME:
+            errors.append(f"Name mismatch: got '{template.get('name')}', expected '{WEBHOOK_TEMPLATE_NAME}'")
+
+        if template.get('template', '').strip() != expected_body.strip():
+            errors.append(f"Template body mismatch")
+
+        if template.get('description', '') != "":
+            errors.append(f"Description mismatch: got '{template.get('description')}', expected ''")
+
+        if template.get('snippet') != False:
+            errors.append(f"Snippet flag mismatch")
+
+        if template.get('default') != False:
+            errors.append(f"Default flag mismatch")
+
+        if template.get('locked') != False:
+            errors.append(f"Locked flag mismatch")
+
+        existing_org_ids = sorted([org['id'] for org in template.get('organizations', [])])
+        if existing_org_ids != sorted([expected_org_id]):
+            errors.append(f"Organization IDs mismatch: got {existing_org_ids}, expected [{expected_org_id}]")
+
+        existing_loc_ids = sorted([loc['id'] for loc in template.get('locations', [])])
+        if existing_loc_ids != sorted([expected_location_id]):
+            errors.append(f"Location IDs mismatch: got {existing_loc_ids}, expected [{expected_location_id}]")
+
+        if errors:
+            print(f"Error: Webhook Template verification failed:", file=sys.stderr)
+            for error in errors:
+                print(f"  - {error}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"  ✓ Webhook Template '{WEBHOOK_TEMPLATE_NAME}' verified")
+
+    def verify_webhook_config(self, webhook_id: int, expected_target_url: str,
+                             expected_template_id: int, expected_http_headers: str):
+        """Verify Webhook configuration matches expected values"""
+        webhook = self._api_get(f"/api/webhooks/{webhook_id}")
+
+        errors = []
+
+        if webhook.get('name') != WEBHOOK_NAME:
+            errors.append(f"Name mismatch: got '{webhook.get('name')}', expected '{WEBHOOK_NAME}'")
+
+        if webhook.get('target_url') != expected_target_url:
+            errors.append(f"Target URL mismatch: got '{webhook.get('target_url')}', expected '{expected_target_url}'")
+
+        # Normalize event names for comparison
+        existing_event = self._normalize_event_name(webhook.get('event', ''))
+        expected_event = self._normalize_event_name(WEBHOOK_EVENT)
+        if existing_event != expected_event:
+            errors.append(f"Event mismatch: got '{existing_event}', expected '{expected_event}'")
+
+        if webhook.get('http_method') != 'POST':
+            errors.append(f"HTTP method mismatch")
+
+        if webhook.get('http_content_type') != 'application/json':
+            errors.append(f"Content type mismatch")
+
+        if str(webhook.get('webhook_template', {}).get('id', '')) != str(expected_template_id):
+            errors.append(f"Template ID mismatch")
+
+        # Compare HTTP headers
+        try:
+            existing_headers = json.loads(webhook.get('http_headers', '{}'))
+            expected_headers = json.loads(expected_http_headers)
+            if existing_headers != expected_headers:
+                errors.append(f"HTTP headers mismatch")
+        except (json.JSONDecodeError, TypeError):
+            errors.append(f"HTTP headers format invalid")
+
+        if webhook.get('enabled') != True:
+            errors.append(f"Enabled state mismatch")
+
+        if webhook.get('verify_ssl') != True:
+            errors.append(f"SSL verification mismatch")
+
+        if errors:
+            print(f"Error: Webhook verification failed:", file=sys.stderr)
+            for error in errors:
+                print(f"  - {error}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"  ✓ Webhook '{WEBHOOK_NAME}' verified")
+        print(f"    Target URL: {webhook.get('target_url')}")
+        print(f"    Event: {webhook.get('event')}")
+        print(f"    Enabled: {webhook.get('enabled')}")
+
+    def verify_configuration(self, template_id: int, webhook_id: int,
+                           template_body: str, org_id: int, location_id: int):
         """Verify Webhook Template and Webhook configuration"""
         if self.dry_run:
             print("\n[DRY-RUN] Skipping verification")
@@ -349,24 +481,12 @@ class SatelliteWebhookSetup:
         print("\nVerifying configuration...")
 
         # Verify Webhook Template
-        template = self._api_get(f"/api/webhook_templates/{template_id}")
-        if template.get('name') != WEBHOOK_TEMPLATE_NAME:
-            print(f"Error: Webhook Template name mismatch", file=sys.stderr)
-            sys.exit(1)
-        print(f"  ✓ Webhook Template '{WEBHOOK_TEMPLATE_NAME}' verified")
+        self.verify_webhook_template_config(template_id, template_body, org_id, location_id)
 
         # Verify Webhook
-        webhook = self._api_get(f"/api/webhooks/{webhook_id}")
-        if webhook.get('name') != WEBHOOK_NAME:
-            print(f"Error: Webhook name mismatch", file=sys.stderr)
-            sys.exit(1)
-        if not webhook.get('enabled'):
-            print(f"Warning: Webhook is not enabled", file=sys.stderr)
-
-        print(f"  ✓ Webhook '{WEBHOOK_NAME}' verified")
-        print(f"    Target URL: {webhook.get('target_url')}")
-        print(f"    Event: {webhook.get('event')}")
-        print(f"    Enabled: {webhook.get('enabled')}")
+        target_url = f"http://{self.ansible1_ip}:{WEBHOOK_PORT}{WEBHOOK_ENDPOINT_PATH}"
+        http_headers = json.dumps({"Authorization": f"Bearer {self.webhook_token}"})
+        self.verify_webhook_config(webhook_id, target_url, template_id, http_headers)
 
 
 def get_ansible1_ip(config_file: str, satellite_host: str) -> str:
@@ -421,6 +541,19 @@ def get_ansible1_ip(config_file: str, satellite_host: str) -> str:
         ip_address = result.stdout.strip()
         if not ip_address:
             print(f"Error: Empty IP address returned", file=sys.stderr)
+            sys.exit(1)
+
+        # Validate IPv4 address format
+        import re
+        ipv4_pattern = r'^(\d{1,3}\.){3}\d{1,3}$'
+        if not re.match(ipv4_pattern, ip_address):
+            print(f"Error: Invalid IPv4 address format: {ip_address}", file=sys.stderr)
+            sys.exit(1)
+
+        # Validate each octet is 0-255
+        octets = ip_address.split('.')
+        if not all(0 <= int(octet) <= 255 for octet in octets):
+            print(f"Error: Invalid IPv4 address (octet out of range): {ip_address}", file=sys.stderr)
             sys.exit(1)
 
         print(f"  ansible-1 IP: {ip_address}")
@@ -543,7 +676,7 @@ Environment Variables:
 
     # Verify configuration
     if not args.dry_run:
-        setup.verify_configuration(template_id, webhook_id)
+        setup.verify_configuration(template_id, webhook_id, template_body, org_id, location_id)
 
     print("\n✅ Satellite Webhook setup completed")
     if not args.dry_run:

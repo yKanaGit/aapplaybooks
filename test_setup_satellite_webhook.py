@@ -148,6 +148,10 @@ class TestSatelliteWebhookSetup(unittest.TestCase):
             'id': 300,
             'name': 'Katello Promote JSON',
             'template': 'old erb content',
+            'description': '',
+            'snippet': False,
+            'default': False,
+            'locked': False,
             'organizations': [{'id': 1}],
             'locations': [{'id': 2}]
         }
@@ -170,6 +174,10 @@ class TestSatelliteWebhookSetup(unittest.TestCase):
             'id': 300,
             'name': 'Katello Promote JSON',
             'template': erb_content,
+            'description': '',
+            'snippet': False,
+            'default': False,
+            'locked': False,
             'organizations': [{'id': 1}],
             'locations': [{'id': 2}]
         }
@@ -214,7 +222,8 @@ class TestSatelliteWebhookSetup(unittest.TestCase):
             'http_content_type': 'application/json',
             'webhook_template': {'id': 100},
             'http_headers': '{"Authorization":"Bearer old-token"}',
-            'enabled': True
+            'enabled': True,
+            'verify_ssl': True
         }
         mock_put.return_value = {}
 
@@ -235,12 +244,36 @@ class TestSatelliteWebhookSetup(unittest.TestCase):
             'http_content_type': 'application/json',
             'webhook_template': {'id': 100},
             'http_headers': '{"Authorization":"Bearer test-token-12345"}',
-            'enabled': True
+            'enabled': True,
+            'verify_ssl': True
         }
 
         webhook_id = self.setup.create_or_update_webhook(template_id=100)
         self.assertEqual(webhook_id, 400)
         mock_put.assert_not_called()
+
+    @patch.object(SatelliteWebhookSetup, '_api_put')
+    @patch.object(SatelliteWebhookSetup, 'get_webhook')
+    def test_update_webhook_on_token_change(self, mock_get, mock_put):
+        """Test updating Webhook when Bearer token changes"""
+        mock_get.return_value = {
+            'id': 400,
+            'name': 'EDA-Content-View-Promote',
+            'target_url': 'http://192.168.0.100:5000/endpoint',
+            'event': 'actions.katello.content_view.promote_succeeded.event.foreman',
+            'http_method': 'POST',
+            'http_content_type': 'application/json',
+            'webhook_template': {'id': 100},
+            'http_headers': '{"Authorization":"Bearer old-token"}',  # Different token
+            'enabled': True,
+            'verify_ssl': True
+        }
+        mock_put.return_value = {}
+
+        webhook_id = self.setup.create_or_update_webhook(template_id=100)
+        self.assertEqual(webhook_id, 400)
+        # Should trigger update due to token difference
+        mock_put.assert_called_once()
 
     @patch.object(SatelliteWebhookSetup, '_api_put')
     @patch.object(SatelliteWebhookSetup, 'get_webhook')
