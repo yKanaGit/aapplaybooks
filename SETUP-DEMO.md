@@ -87,8 +87,6 @@
 
 ### 🚀 簡易セットアップ（統合スクリプト）
 
-**注意**: 統合スクリプト（setup-demo.sh）は現在開発中です。個別スクリプトによる構築手順は引き続き利用可能です。
-
 RHDP環境払い出し後、最小限のコマンドでデモ環境を構築：
 
 ```bash
@@ -97,11 +95,8 @@ cd ~/
 git clone https://github.com/yKanaGit/aapplaybooks.git
 cd aapplaybooks
 
-# 2. 統合セットアップスクリプト実行（開発中）
-# ./setup-demo.sh
-# 
-# または個別スクリプトによる構築（推奨）
-# 以下の「Phase別構築手順」を参照
+# 2. 統合セットアップスクリプト実行
+./setup-demo.sh
 ```
 
 **必要な入力情報**:
@@ -109,16 +104,32 @@ cd aapplaybooks
 - RHDPユーザー名
 - Satellite adminパスワード
 - AAP OAuth2トークン
-- Slack Webhook URL（脆弱性通知用）
-- Slack Webhook URL（パッチ通知用）
+- Slack Webhook URL（1つ）
 
 URLやIPアドレスは自動的に導出されます。
 
-**実行モード**（開発中）:
+**実行モード**:
 - 通常実行: `./setup-demo.sh`
 - Dry-run: `./setup-demo.sh --dry-run`
 - フェーズ指定: `./setup-demo.sh --from 4`
 - 検証のみ: `./setup-demo.sh --verify`
+
+**実装済み機能**:
+- Phase 0: Mac環境準備（Python仮想環境、依存パッケージ）
+- Phase 1: SSH鍵認証設定（bootstrap-ssh.sh）
+- Phase 2: Lightspeed on Satellite構築（setup-lightspeed-simple.sh）
+- Phase 3: Content View構築（setup-patch-demo.sh）
+- Phase 4: AAP resources構築（各種Pythonスクリプト）
+- Phase 5: EDA rulebook環境構築（setup-eda-rulebook.sh）
+- Phase 6: Satellite webhook設定（setup-satellite-webhook.py）
+- Phase 7: 最終検証
+
+**実環境での未検証項目**:
+- 全Phase統合実行
+- エラー時の自動リカバリー
+- 複数RHDP環境間での認証情報分離
+- restore-demo.shの非対話実行
+- EDA rulebook自動起動
 
 ---
 
