@@ -1170,7 +1170,7 @@ cd ~/eda-demo
 ```
 
 **セキュリティ**:
-- AAP_TOKENは環境変数CONTROLLER_TOKENとして安全に渡されます（CLIには表示されません）
+- AAP_TOKENは環境変数EDA_CONTROLLER_TOKENとして安全に渡されます（CLIには表示されません）
 - WEBHOOK_TOKENはwebhook_tokenに変換されてRulebookで使用されます
 - ログファイル（ansible-rulebook.log）のアクセス権限は600に制限されます
 

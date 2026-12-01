@@ -69,7 +69,7 @@ Examples:
   $(basename "$0") stop
 
 Notes:
-  - ansible-rulebook uses CONTROLLER_TOKEN environment variable for AAP authentication
+  - ansible-rulebook uses EDA_CONTROLLER_TOKEN environment variable for AAP authentication
   - WEBHOOK_TOKEN is converted to webhook_token for use in rulebook
 
 EOF
@@ -179,9 +179,9 @@ start_rulebook() {
     # Convert WEBHOOK_TOKEN to webhook_token for rulebook variable
     export webhook_token="${WEBHOOK_TOKEN}"
 
-    # Use CONTROLLER_TOKEN environment variable for AAP authentication
+    # Use EDA_CONTROLLER_TOKEN environment variable for AAP authentication
     # This avoids exposing token in command line arguments
-    export CONTROLLER_TOKEN="${AAP_TOKEN}"
+    export EDA_CONTROLLER_TOKEN="${AAP_TOKEN}"
 
     # Start ansible-rulebook in background
     echo "Starting ansible-rulebook (background)..."
