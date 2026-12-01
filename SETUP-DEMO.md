@@ -85,6 +85,47 @@
 
 ## セットアップ手順
 
+### 🚀 簡易セットアップ（統合スクリプト）
+
+**注意**: 統合スクリプト（setup-demo.sh）は現在開発中です。個別スクリプトによる構築手順は引き続き利用可能です。
+
+RHDP環境払い出し後、最小限のコマンドでデモ環境を構築：
+
+```bash
+# 1. リポジトリクローン
+cd ~/
+git clone https://github.com/yKanaGit/aapplaybooks.git
+cd aapplaybooks
+
+# 2. 統合セットアップスクリプト実行（開発中）
+# ./setup-demo.sh
+# 
+# または個別スクリプトによる構築（推奨）
+# 以下の「Phase別構築手順」を参照
+```
+
+**必要な入力情報**:
+- RHDPドメイン（例: xxxxx.sandboxNNNN.opentlc.com）
+- RHDPユーザー名
+- Satellite adminパスワード
+- AAP OAuth2トークン
+- Slack Webhook URL（脆弱性通知用）
+- Slack Webhook URL（パッチ通知用）
+
+URLやIPアドレスは自動的に導出されます。
+
+**実行モード**（開発中）:
+- 通常実行: `./setup-demo.sh`
+- Dry-run: `./setup-demo.sh --dry-run`
+- フェーズ指定: `./setup-demo.sh --from 4`
+- 検証のみ: `./setup-demo.sh --verify`
+
+---
+
+### Phase別構築手順（推奨）
+
+以下の手順で個別にセットアップを実施できます。
+
 ### Phase 0: Mac環境準備
 
 #### 1. リポジトリクローン
