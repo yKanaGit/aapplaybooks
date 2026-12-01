@@ -1,0 +1,17 @@
+<%#
+name: Katello Promote JSON
+description: JSON payload for EDA integration
+snippet: false
+model: WebhookTemplate
+-%>
+<%=
+  payload({
+    "content_view_id": @object.content_view_id,
+    "content_view_name": @object.content_view_name,
+    "content_view_label": @object.content_view_label,
+    "environments": @object.environments,
+    "organization_id": @object.organization_id,
+    "task_result": @object.task.result,
+    "task_state": @object.task.state
+  })
+-%>

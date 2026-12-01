@@ -1194,13 +1194,46 @@ cd ~/eda-demo
 - Organization: Default
 - extra_vars: apply_patch=true
 
-#### Webhook認証
+#### Satellite Webhook設定
 
-- **方式**: Bearer Token認証
-- **Token設定**: 環境変数`WEBHOOK_TOKEN`で指定
-- **Satellite Webhook設定**: 手動設定が必要
-  - URL: `http://<ansible-1-ip>:5000`
-  - Token: `WEBHOOK_TOKEN`と同じ値
+**自動化スクリプト**:
+```bash
+# 環境変数設定
+export SATELLITE_URL='https://satellite.example.com'
+export SATELLITE_USERNAME='admin'
+export SATELLITE_PASSWORD='password'
+export WEBHOOK_TOKEN='your-webhook-secret-token'
+
+# Webhook設定自動化
+./setup-satellite-webhook.py lightspeed.env
+
+# Dry-run
+./setup-satellite-webhook.py lightspeed.env --dry-run
+```
+
+**作成されるリソース**:
+1. Webhook Template: `Katello Promote JSON`
+   - JSON payload生成（Content View ID、Organization ID等）
+   - Default Organization、Default Locationに配置
+
+2. Webhook: `EDA-Content-View-Promote`
+   - イベント: Content View昇格成功
+   - URL: `http://<ansible-1-ip>:5000/endpoint`
+   - 認証: Bearer Token
+   - HTTPメソッド: POST
+   - Content-Type: application/json
+
+**動作**:
+- 既存リソースがない場合は新規作成
+- 既存リソースに差分がある場合は更新
+- 設定が一致している場合はskip
+- ansible-1内部IPは自動取得
+- Organization/Location IDは動的取得
+
+**セキュリティ**:
+- Webhook TokenをGitHubやログに保存しない
+- 環境変数または対話入力で指定
+- HTTP HeadersはJSON文字列形式で安全に受け渡し
 
 #### 注意事項
 
