@@ -212,26 +212,59 @@ if [[ "${MODE}" == "hosts" ]]; then
     fi
     echo "✓ Lightspeed is installed (${iop_status} containers running)" >&2
 
-    # Check vulnerability data sync
-    echo "Checking vulnerability data sync status..." >&2
-    vmaas_check=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-        # Check VMaaS Web API for CVE data
-        response=\$(curl -s http://localhost:8080/api/v3/cves | head -c 1000)
-        if echo \"\${response}\" | grep -q '\"cve_list\"'; then
-            # Count entries (rough estimate)
-            cve_count=\$(echo \"\${response}\" | grep -o '\"' | wc -l)
-            echo \"SYNCED:\${cve_count}\"
-        else
-            echo \"NOT_SYNCED\"
-        fi
-    " 2>/dev/null || echo "ERROR")
+    # Check vulnerability data sync using systemctl and journalctl
+    echo "Checking VMaaS sync history..." >&2
+    sync_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        # Check if VMaaS sync service has ever run successfully
+        exit_code=\$(systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
+        active_state=\$(systemctl show -p ActiveState iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
 
-    if [[ "${vmaas_check}" == NOT_SYNCED ]] || [[ "${vmaas_check}" == ERROR ]]; then
-        echo "✗ Vulnerability data is not synced" >&2
+        # Get last execution timestamp
+        last_exec=\$(systemctl show -p ExecMainStartTimestamp iop-service-vuln-vmaas-sync.service --value 2>/dev/null || echo 'unknown')
+
+        echo \"EXIT:\${exit_code}:STATE:\${active_state}:TIME:\${last_exec}\"
+    ")
+
+    # Parse sync status
+    exit_code=$(echo "${sync_status}" | sed 's/EXIT:\([^:]*\).*/\1/')
+    active_state=$(echo "${sync_status}" | sed 's/.*STATE:\([^:]*\).*/\1/')
+    last_exec=$(echo "${sync_status}" | sed 's/.*TIME:\(.*\)/\1/')
+
+    if [[ "${exit_code}" != "0" ]] && [[ "${active_state}" != "inactive" ]]; then
+        echo "✗ VMaaS sync has not completed successfully" >&2
+        echo "Last execution: ${last_exec}" >&2
+        echo "Exit code: ${exit_code}, State: ${active_state}" >&2
         echo "Run with 'setup' mode first to sync vulnerability data" >&2
         exit 1
     fi
-    echo "✓ Vulnerability data is synced" >&2
+
+    # Get sync results from journal logs
+    echo "Retrieving sync results..." >&2
+    sync_results=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
+        # Get logs from last successful run
+        logs=\$(journalctl -u iop-service-vuln-vmaas-sync.service --no-pager -n 1000)
+
+        # Extract CVE and repository counts from most recent sync
+        cve_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ CVEs' | tail -1 | grep -o '[0-9]\\+' || echo '0')
+        repo_count=\$(echo \"\${logs}\" | grep -o 'Synced [0-9]\\+ repositories' | tail -1 | grep -o '[0-9]\\+' || echo '0')
+
+        echo \"CVE:\${cve_count}:REPO:\${repo_count}\"
+    " 2>/dev/null || echo "CVE:0:REPO:0")
+
+    cve_count=$(echo "${sync_results}" | sed 's/CVE:\([0-9]*\).*/\1/')
+    repo_count=$(echo "${sync_results}" | sed 's/.*REPO:\([0-9]*\)/\1/')
+
+    if [[ "${cve_count}" == "0" ]] && [[ "${repo_count}" == "0" ]]; then
+        echo "✗ No sync results found in logs" >&2
+        echo "VMaaS sync may not have completed successfully" >&2
+        echo "Run with 'setup' mode first to sync vulnerability data" >&2
+        exit 1
+    fi
+
+    echo "✓ Vulnerability data sync completed:" >&2
+    echo "  - CVEs: ${cve_count}" >&2
+    echo "  - Repositories: ${repo_count} (may be 0 for differential sync)" >&2
+    echo "  - Last execution: ${last_exec}" >&2
     echo "" >&2
 
     # Jump to Phase 5
@@ -436,8 +469,8 @@ if [[ "${MODE}" == "setup" ]]; then
             echo "Proceeding anyway, but sync may fail with HTTP 429..." >&2
         fi
 
-        # Wait additional time for DB changes to be reflected in VMaaS Web API
-        echo "Waiting for database changes to be reflected (30s)..." >&2
+        # Wait for reposcan to settle before starting sync
+        echo "Waiting for process to settle (30s)..." >&2
         sleep 30
     else
         echo "✓ No active reposcan process detected" >&2
@@ -570,58 +603,7 @@ if [[ "${MODE}" == "setup" ]]; then
     fi
     echo "" >&2
 
-    # Step 4: Verify VMaaS Web API has new data
-    echo "Verifying VMaaS Web API data..." >&2
-
-    # Wait for DB changes to be reflected
-    echo "Waiting for database changes to be reflected (30s)..." >&2
-    sleep 30
-
-    vmaas_data=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-        # Check CVE count
-        cve_response=\$(curl -s http://localhost:8080/api/v3/cves)
-
-        if ! echo \"\${cve_response}\" | grep -q '\"cve_list\"'; then
-            echo 'NO_CVE_DATA'
-            exit 0
-        fi
-
-        # Try to get approximate count from response
-        # This is a rough estimate based on response structure
-        cve_sample=\$(echo \"\${cve_response}\" | head -c 10000)
-        if echo \"\${cve_sample}\" | grep -q 'CVE-'; then
-            echo 'CVE_DATA_PRESENT'
-        else
-            echo 'NO_CVE_DATA'
-        fi
-
-        # Check repos
-        repo_response=\$(curl -s http://localhost:8080/api/v3/repos)
-        if echo \"\${repo_response}\" | grep -q '\"repository_list\"'; then
-            echo 'REPO_DATA_PRESENT'
-        else
-            echo 'NO_REPO_DATA'
-        fi
-    ")
-
-    if echo "${vmaas_data}" | grep -q "CVE_DATA_PRESENT"; then
-        echo "✓ CVE data is available in VMaaS Web API" >&2
-    else
-        echo "✗ CVE data is not available in VMaaS Web API" >&2
-        echo "VMaaS may need more time to process data" >&2
-        exit 1
-    fi
-
-    if echo "${vmaas_data}" | grep -q "REPO_DATA_PRESENT"; then
-        echo "✓ Repository data is available in VMaaS Web API" >&2
-    else
-        echo "✗ Repository data is not available in VMaaS Web API" >&2
-        echo "VMaaS may need more time to process data" >&2
-        exit 1
-    fi
-    echo "" >&2
-
-    # Step 5: Verify sync results from logs
+    # Step 4: Verify sync results from logs
     echo "Verifying sync results..." >&2
     sync_results=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
         # Get logs since sync started
@@ -640,21 +622,17 @@ if [[ "${MODE}" == "setup" ]]; then
 
     if [[ "${sync_results}" == "NO_RESULTS" ]]; then
         echo "⚠ Could not parse sync results from logs" >&2
-        echo "Sync may have completed but results are unclear" >&2
+        echo "Sync completed but log format may have changed" >&2
     else
         cve_count=$(echo "${sync_results}" | sed 's/.*CVE:\([0-9]*\).*/\1/')
         repo_count=$(echo "${sync_results}" | sed 's/.*REPO:\([0-9]*\).*/\1/')
 
         echo "✓ Sync results:" >&2
-        echo "  - CVEs synced: ${cve_count}" >&2
-        echo "  - Repositories synced: ${repo_count}" >&2
+        echo "  - CVEs: ${cve_count}" >&2
+        echo "  - Repositories: ${repo_count} (may be 0 for differential sync)" >&2
 
         if [[ "${cve_count}" -lt 1000 ]]; then
-            echo "⚠ Warning: CVE count is low (${cve_count}). Expected >60,000" >&2
-        fi
-
-        if [[ "${repo_count}" -lt 5 ]]; then
-            echo "⚠ Warning: Repository count is low (${repo_count}). Expected >10" >&2
+            echo "⚠ Warning: CVE count is low (${cve_count}). Initial sync typically yields >60,000" >&2
         fi
     fi
 

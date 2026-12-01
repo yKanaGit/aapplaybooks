@@ -180,10 +180,10 @@ exit
 - Phase 2: Red Hat Registryログイン
 - Phase 3: Lightspeed on-premisesインストール
 - Phase 4: 脆弱性データ同期
-  - reposcan処理との競合を回避
-  - CVE map download
-  - VMaaS reposcan
-  - CVEとリポジトリ情報の取得確認
+  - 既存reposcan処理の完了待機（最大10分）
+  - CVE map download（systemctl経由）
+  - VMaaS reposcan（systemctl経由）
+  - journalctlログから同期結果を確認（CVE件数、リポジトリ件数）
 - Phase 5: Insights Client導入・登録
 
 **確認方法**:
@@ -240,9 +240,22 @@ Lightspeed導入済みで脆弱性データ同期済みの環境に対して、P
 ./setup-lightspeed-simple.sh lightspeed.env hosts
 ```
 
-前提条件:
+前提条件確認:
 - Lightspeedコンテナが起動済み（7個以上）
-- 脆弱性データが同期済み（VMaaS Web APIにCVEデータが存在）
+- VMaaS Sync serviceが正常終了している（ExecMainStatus=0）
+- journalctlログに同期結果が記録されている（CVE件数、リポジトリ件数）
+
+確認コマンド:
+```bash
+# Lightspeedコンテナ数確認
+sudo podman ps --filter 'label=com.redhat.component' --format '{{.Names}}' | grep iop | wc -l
+
+# VMaaS Sync終了コード確認
+sudo systemctl show -p ExecMainStatus iop-service-vuln-vmaas-sync.service --value
+
+# 同期結果確認
+sudo journalctl -u iop-service-vuln-vmaas-sync.service --no-pager | grep -E "Synced.*CVEs|Synced.*repositories"
+```
 
 **既知の問題**:
 
