@@ -512,11 +512,8 @@ if [[ "${MODE}" == "setup" ]]; then
 
     # Step 2: CVE map download
     echo "Starting CVE map download..." >&2
-    cvemap_result=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "
-        systemctl start iop-cvemap-download.service 2>&1
-    " 2>&1 || echo "START_FAILED")
-
-    if echo "${cvemap_result}" | grep -qi "failed"; then
+    cvemap_unit=iop-cvemap-download.service
+    if ! cvemap_result=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl start ${cvemap_unit}" 2>&1); then
         echo "✗ CVE map download service failed to start" >&2
         echo "Error: ${cvemap_result}" >&2
         exit 1
@@ -527,21 +524,27 @@ if [[ "${MODE}" == "setup" ]]; then
     max_wait=180
     elapsed=0
     while (( elapsed < max_wait )); do
-        service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl is-active iop-cvemap-download.service 2>/dev/null || echo 'unknown'")
+        if ! service_status=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" \
+            "systemctl show -p ActiveState --value ${cvemap_unit}"); then
+            echo "✗ Could not read ActiveState for ${cvemap_unit}" >&2
+            exit 1
+        fi
 
-        if [[ "${service_status}" == "inactive" ]]; then
-            # Check if it succeeded
-            exit_code=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" "systemctl show -p ExecMainStatus iop-cvemap-download.service --value 2>/dev/null || echo '1'")
-            if [[ "${exit_code}" == "0" ]]; then
+        if [[ "${service_status}" == "inactive" || "${service_status}" == "failed" ]]; then
+            if ! status_info=$(ssh_exec "${SATELLITE_USER}" "${SATELLITE_HOST}" \
+                "systemctl show -p Result -p ExecMainStatus ${cvemap_unit}"); then
+                echo "✗ Could not read Result and ExecMainStatus for ${cvemap_unit}" >&2
+                exit 1
+            fi
+            result=$(sed -n 's/^Result=//p' <<< "${status_info}")
+            exit_code=$(sed -n 's/^ExecMainStatus=//p' <<< "${status_info}")
+            if [[ "${service_status}" == "inactive" && "${result}" == "success" && "${exit_code}" == "0" ]]; then
                 echo "✓ CVE map download completed" >&2
                 break
             else
-                echo "✗ CVE map download failed (exit: ${exit_code})" >&2
+                echo "✗ CVE map download failed (ActiveState=${service_status}, Result=${result}, ExecMainStatus=${exit_code})" >&2
                 exit 1
             fi
-        elif [[ "${service_status}" == "failed" ]]; then
-            echo "✗ CVE map download service failed" >&2
-            exit 1
         fi
 
         sleep 5

@@ -10,6 +10,7 @@
 
 ## LightspeedのCVEメタデータとVMaaS
 
+- **実RHDP試験で確認済み。** CVEマップのサービスが約2秒で正常終了した後、旧版の `systemctl is-active … || echo unknown` は `inactive` と `unknown` の2行を返しました。`is-active` が非アクティブ時に非ゼロで終了するためで、旧版は `inactive` と完全一致せず180秒後にタイムアウトしていました。現行版は `systemctl show -p ActiveState --value` で状態を読み、`inactive`・`Result=success`・`ExecMainStatus=0` が揃った時点で先に進みます。起動や状態取得のコマンドが失敗した場合は、その診断を表示して停止します。
 - **確認済み。** CVEマップ取得は `iop-cvemap-download.service`、VMaaSは `iop-service-vuln-vmaas-sync.service` で確認します。VMaaSの完了は直近実行の `Result=success`、`ExecMainStatus=0`、`ActiveState=inactive` と、同じ実行のログにある `Fetched … CVEs from VMaaS`、`Finished syncing CVE metadata`、`VMaaS sync finished` で判定します。差分同期では取得リポジトリが0件でも成立します。過去にはreposcan実行中の429と、RHEL 8のreposcanでのPostgreSQLの `stack depth limit exceeded` が記録されています。後者はVMaaS成功ログの有無で判断します。コミット `1f5a3ed`、`eac47b9`、`7da9357` を参照してください。
 - **確認する候補。** 同期が終わらない場合は、先行reposcanの進行状況、CVEマップ取得の終了状態、Satelliteからの名前解決・通信、Registry認証、IoPコンテナの稼働を確認します。サービスの `inactive` 表示だけでは成功かどうか判断できません。
 
@@ -23,6 +24,8 @@ sudo journalctl -u iop-service-vuln-vmaas-sync.service -n 100 --no-pager
 ```
 
 同期が成功してInsights設定だけが残っている場合、`setup-lightspeed-simple.sh <設定> hosts` で導入・登録・アップロードをやり直せます。参照だけなら `verify` を使います。
+
+旧版でCVEマップの完了待ちによりPhase 2が停止した場合は、修正版で同じドメインを指定して `setup-demo.sh --domain <RHDP_DOMAIN> --from 2` を実行します。稼働中のLightspeedを再利用し、CVEマップとVMaaSの同期から処理を進めます。サービス自体が失敗していた場合は、上記の `systemctl show` と `journalctl` で原因を解消してから再開します。
 
 ## Hammer JSONとErrata状態
 

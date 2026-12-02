@@ -123,12 +123,83 @@ def mock_internal_ssh(outer_args, command, home):
             output.write(f"{host} ssh-ed25519 fixture-confirmed-key\n")
 
 
+def mock_lightspeed_ssh(remote):
+    if "iop-cvemap-download.service" in remote:
+        # Execute exactly the Satellite command, including any shell fallback.
+        script = remote.split("<<'REMOTE_END'\n", 1)[1].rsplit("\nREMOTE_END", 1)[0]
+        sys.exit(subprocess.run(["/bin/bash", "-c", script]).returncode)
+    if "satellite-installer" in remote:
+        require(False, "Lightspeed installer ran despite the installed containers")
+    if "FQDN=$(hostname -f)" in remote:
+        print("DNS_OK")
+    elif "podman pull" in remote:
+        print("AUTH_OK")
+    elif "echo 'INSTALLED'" in remote:
+        mock_event("lightspeed:iop-present")
+        print("INSTALLED")
+    elif "podman logs" in remote:
+        print("IDLE")
+    elif "systemctl start iop-service-vuln-vmaas-sync.service" in remote:
+        mock_event("lightspeed:vmaas-start")
+    elif "systemctl show -p ActiveState iop-service-vuln-vmaas-sync.service" in remote:
+        print("inactive")
+    elif "systemctl show -p Result iop-service-vuln-vmaas-sync.service" in remote:
+        print("RESULT:success:EXIT:0")
+    elif "journalctl -u iop-service-vuln-vmaas-sync.service" in remote:
+        print("CVE:60000:REPO:0:META:1:FIN:1")
+    elif "echo 'SSH OK'" in remote:
+        print("SSH OK")
+    elif "id -u" in remote:
+        print("0")
+    elif "rpm -q insights-client" in remote:
+        print("insights-client-fixture")
+    elif "insights-client --status" in remote:
+        print("System is registered")
+    elif "hammer host set-parameter" in remote or "\ninsights-client\n" in remote:
+        return
+    elif "podman ps" in remote:
+        print("7")
+    else:
+        require(False, "unexpected Lightspeed remote command")
+
+
+def mock_cvemap_systemctl(args):
+    require("iop-cvemap-download.service" in args, "mock only the CVE map unit")
+    mock_event(f"lightspeed:cvemap:{args[0]}")
+    scenario = os.environ.get("MOCK_CVEMAP", "success")
+    if args[0] == "start":
+        if scenario == "start-error":
+            sys.exit("Could not contact the service manager")
+    elif args[0] == "is-active":
+        print("inactive")
+        sys.exit(3)
+    elif args[0] == "show":
+        if scenario == "query-error" and "ActiveState" in args:
+            print("inactive")
+            sys.exit("Could not read service properties")
+        if "ActiveState" in args:
+            require("--value" in args, "read ActiveState as a value")
+            print("failed" if scenario == "failed" else "inactive")
+        elif "Result" in args and "ExecMainStatus" in args:
+            print("ExecMainStatus=1" if scenario in ("failed", "bad-status") else "ExecMainStatus=0")
+            print("Result=exit-code" if scenario in ("failed", "bad-result") else "Result=success")
+            if scenario == "details-error":
+                sys.exit("Could not read service result")
+        else:
+            require(False, "unexpected systemctl property request")
+    else:
+        require(False, "unexpected systemctl command")
+
+
 def mock_ssh(args):
     require(len(args) > 1, "SSH arguments")
     host, command = (args[-3], "bash -s") if args[-2:] == ["bash", "-s"] else args[-2:]
     domain = os.environ["MOCK_DOMAIN"]
     require(host == f"student@ansible-1.{domain}", "Bastion target")
     home = Path(os.environ["MOCK_REMOTE"]) / domain
+    if command == "bash -s" and os.environ.get("MOCK_COMPONENT") == "lightspeed-setup":
+        mock_lightspeed_ssh(sys.stdin.read())
+        return
     if os.environ.get("MOCK_COMPONENT") == "patch-verify":
         remote = sys.stdin.read()
         for option in ("StrictHostKeyChecking=yes", "UpdateHostKeys=no", "CheckHostIP=no"):
@@ -183,6 +254,10 @@ def mock_command(command, args):
     env = os.environ
     if command == "ssh":
         mock_ssh(args)
+    elif command == "systemctl":
+        mock_cvemap_systemctl(args)
+    elif command == "sleep":
+        mock_event("lightspeed:sleep")
     elif command == "stat":
         print(f"{stat.S_IMODE(os.stat(args[-1]).st_mode):o}")
     elif command == "mv":
@@ -264,6 +339,10 @@ def mock_command(command, args):
             if mode == "setup":
                 require(env.get("REGISTRY_USERNAME") == "registry-fixture", "registry user")
                 require(env.get("REGISTRY_PASSWORD") == REGISTRY_PASSWORD, "registry password round trip")
+                if env.get("MOCK_REAL_LIGHTSPEED") == "1":
+                    result = subprocess.run([str(ROOT / command), *args],
+                                            env={**env, "MOCK_COMPONENT": "lightspeed-setup"})
+                    sys.exit(result.returncode)
         elif command == "setup-patch-demo.sh":
             mock_event(f"patch:{mode}")
             if mode == "probe":
@@ -365,6 +444,48 @@ class MasterScriptTests(unittest.TestCase):
                             if not line.startswith("satellite "))
         known.write_text(remaining)
         return remaining
+
+    def prepare_lightspeed_resume(self):
+        self.assertNotEqual(self.run_master(fresh=True, MOCK_FAIL="lightspeed:setup").returncode, 0)
+        self.assert_progress(1)
+        self.trace.unlink()
+        for name in ("systemctl", "sleep"):
+            (self.bin / name).symlink_to((self.bin / "ssh").resolve())
+
+    def test_resume_with_lightspeed_installed_and_cvemap_inactive_after_success(self):
+        self.prepare_lightspeed_resume()
+        result = self.run_master("--from", "2", MOCK_REAL_LIGHTSPEED="1")
+        self.assert_ok(result)
+        self.assertIn("Lightspeed is already installed and running", result.stderr)
+        self.assertIn("CVE map download completed", result.stderr)
+        events = self.events()
+        self.assertIn("lightspeed:iop-present", events)
+        self.assertIn("lightspeed:cvemap:show", events)
+        self.assertNotIn("lightspeed:cvemap:is-active", events)
+        self.assertNotIn("lightspeed:sleep", events)
+        self.assertLess(events.index("lightspeed:vmaas-start"), events.index("record:2"))
+        self.assert_progress(7)
+
+    def test_cvemap_failures_stop_phase2_before_vmaas(self):
+        self.prepare_lightspeed_resume()
+        for scenario, diagnostic in (
+            ("failed", "ActiveState=failed, Result=exit-code, ExecMainStatus=1"),
+            ("bad-result", "ActiveState=inactive, Result=exit-code, ExecMainStatus=0"),
+            ("bad-status", "ActiveState=inactive, Result=success, ExecMainStatus=1"),
+            ("query-error", "Could not read ActiveState"),
+            ("details-error", "Could not read Result and ExecMainStatus"),
+            ("start-error", "CVE map download service failed to start"),
+        ):
+            with self.subTest(scenario=scenario):
+                result = self.run_master("--from", "2", MOCK_REAL_LIGHTSPEED="1", MOCK_CVEMAP=scenario)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("timeout", result.stderr)
+                self.assertNotIn("lightspeed:sleep", self.events())
+                self.assertNotIn("lightspeed:vmaas-start", self.events())
+                self.assertNotIn("record:2", self.events())
+                self.assert_progress(1)
+                self.trace.unlink()
 
     def assert_progress(self, phase, domain=DOMAIN):
         self.assertEqual((self.state(domain) / "phase").read_text().strip(), str(phase))
