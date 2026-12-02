@@ -98,6 +98,13 @@ def mock_internal_ssh(outer_args, command, home):
         if os.environ.get("MOCK_CHANGED_HOST") == host:
             sys.exit("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.")
         if not registered:
+            if os.environ.get("MOCK_PADDED_SSH_DIAGNOSTIC") == host:
+                sys.stderr.write(
+                    "\r\nWARNING: connection is not using a post-quantum key exchange algorithm.\r\n"
+                    f"\r\n\x1b[0mNo ED25519 host key is known for {host} and you have requested strict checking."
+                    "\x1b[0m \t\r\n\r\nHost key verification failed.\r\n"
+                )
+                sys.exit(255)
             sys.exit(f"No ED25519 host key is known for {host} and you have requested strict checking.\n"
                      "Host key verification failed.")
         if os.environ.get("MOCK_SUDO_DENIED") == host:
@@ -517,14 +524,27 @@ class MasterScriptTests(unittest.TestCase):
         result = self.run_master(fresh=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("interactive terminal", result.stderr)
+        self.assertNotIn("Setup failed in Phase 1", result.stderr)
         self.assertEqual(self.events()[-1], "internal:check:satellite")
         self.assertEqual(self.known_hosts().read_text(), remaining)
         self.assert_progress(0)
+
+    def test_padded_ssh_diagnostic_with_pq_warning_reaches_confirmation_without_err_trap(self):
+        remaining = self.forget_satellite_key()
+        result = self.run_master(fresh=True, confirmation="yes", MOCK_PADDED_SSH_DIAGNOSTIC="satellite")
+        self.assert_ok(result)
+        self.assertIn("WARNING: connection is not using a post-quantum key exchange algorithm.", result.stderr)
+        self.assertIn("No ED25519 host key is known for satellite", result.stderr)
+        self.assertNotIn("Setup failed in Phase 1", result.stderr)
+        self.assertIn("internal:confirm:satellite", self.events())
+        self.assertEqual(self.known_hosts().read_text(), remaining + "satellite ssh-ed25519 fixture-confirmed-key\n")
+        self.assert_progress(7)
 
     def test_rejecting_an_unknown_key_stops_phase1_without_recording_it(self):
         remaining = self.forget_satellite_key()
         result = self.run_master(fresh=True, confirmation="no")
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Setup failed in Phase 1", result.stderr)
         self.assertEqual(self.events()[-1], "internal:confirm:satellite")
         self.assertEqual(self.known_hosts().read_text(), remaining)
         self.assert_progress(0)
@@ -534,6 +554,8 @@ class MasterScriptTests(unittest.TestCase):
         result = self.run_master(fresh=True, MOCK_CHANGED_HOST="node1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("REMOTE HOST IDENTIFICATION HAS CHANGED", result.stderr)
+        self.assertIn("SSH host key mismatch", result.stderr)
+        self.assertNotIn("Setup failed in Phase 1", result.stderr)
         self.assertEqual(self.events()[-1], "internal:check:node1")
         self.assertEqual(self.known_hosts().read_bytes(), known)
         self.assert_progress(0)
@@ -543,6 +565,7 @@ class MasterScriptTests(unittest.TestCase):
         result = self.run_master(fresh=True, MOCK_SUDO_DENIED="node3")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("sudo: a password is required", result.stderr)
+        self.assertNotIn("Setup failed in Phase 1", result.stderr)
         self.assertEqual(self.events()[-1], "internal:check:node3")
         self.assertEqual(self.known_hosts().read_bytes(), known)
         self.assert_progress(0)

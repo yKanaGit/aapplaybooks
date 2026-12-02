@@ -202,22 +202,35 @@ phase0() {
 }
 
 check_internal_ssh() {
-    local user="$1" host="$2" target output strict_command
+    local user="$1" host="$2" target output strict_command line unknown_key=false
     local options='-T -o ConnectTimeout=10 -o UpdateHostKeys=no -o ControlPath=none -o CheckHostIP=no -o VerifyHostKeyDNS=no'
     local root_check='test "$(id -u)" = 0'
+    local unknown_diagnostic='^[[:blank:]]*No [^[:blank:]]+ host key is known for ([^[:blank:]]+) and you have requested strict checking\.[[:blank:]]*$'
     [[ "${user}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ && "${host}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] ||
         fail 'Invalid internal SSH user or hostname in the saved connection settings.'
     target="${user}@${host}"
     strict_command="LC_ALL=C ssh ${options} -o BatchMode=yes -o StrictHostKeyChecking=yes ${target} 'sudo -n bash -s'"
 
     printf 'Checking SSH and passwordless sudo from the Bastion to %s\n' "${target}" >&2
-    if output=$(bastion_ssh -T "${strict_command}" <<< "${root_check}" 2>&1); then
+    # Bash 3.2 can run the inherited ERR trap inside a conditional command substitution.
+    if output=$(trap - ERR; bastion_ssh -T "${strict_command}" <<< "${root_check}" 2>&1); then
         return 0
     fi
+    # Strip terminal escape sequences, CR and other control bytes, preserving lines and tabs.
+    output=$(LC_ALL=C sed -E $'s/\033\\[[0-?]*[ -/]*[@-~]//g' <<< "${output}" |
+        LC_ALL=C tr -d '\000-\010\013-\037\177')
     printf '%s\n' "${output}" >&2
-    if ! grep -Eq '^No [^ ]+ host key is known for .+ and you have requested strict checking\.$' <<< "${output}"; then
-        fail "SSH or passwordless sudo failed on ${host}. Check the preceding diagnostic."
-    fi
+    while IFS= read -r line; do
+        case "${line}" in
+            *'REMOTE HOST IDENTIFICATION HAS CHANGED!'*|*"Host key for ${host} has changed"*|*'REVOKED HOST KEY DETECTED'*)
+                fail "SSH host key mismatch or revocation on ${host}. Verify the key with a trusted source."
+                ;;
+        esac
+        if [[ "${line}" =~ ${unknown_diagnostic} && "${BASH_REMATCH[1]}" == "${host}" ]]; then
+            unknown_key=true
+        fi
+    done <<< "${output}"
+    "${unknown_key}" || fail "SSH or passwordless sudo failed on ${host}. Check the preceding diagnostic."
 
     [[ -t 0 ]] || fail "Verify the host key for ${host} in an interactive terminal and rerun Phase 1."
     printf 'Compare the host key fingerprint for %s with a trusted source before confirming.\n' "${host}" >&2
